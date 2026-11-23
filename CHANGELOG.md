@@ -8,6 +8,11 @@ All notable changes to this project are documented here.
 
 ### Production hardening (100+ concurrent client 向け)
 
+- **slowloris 対策（最初のヘッダ読みにタイムアウト）**: `handleConnection`
+  の初回リクエスト（`request_count == 0`）に `SO_RCVTIMEO=15s` を課し、
+  1 バイトずつダラダラ送ってハンドラを握り続け `max_clients` を枯渇させる
+  攻撃を遮断。`source_login` / `client_get` の長時間ストリームへ引き渡す直前に
+  タイムアウトを 0（無制限）へ戻すのでストリーミング挙動は不変。
 - **RingBuffer Mutex → RwLock**: writer (source.writeChunk) は exclusive、
   reader (client) は shared lock に変更。100+ rover が同じ source を
   同時に読む構成で reader 同士の競合が消える。`tools/stress.py` の 100

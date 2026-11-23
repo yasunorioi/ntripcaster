@@ -463,6 +463,10 @@ fn setKeepAliveTimeout(stream: std.net.Stream, secs: u32) !void {
 /// V2 client-side keep-alive の上限（1 コネクション内のリクエスト最大数とアイドル秒数）。
 const MAX_REQUESTS_PER_CONN: u32 = 20;
 const KEEP_ALIVE_IDLE_SECS: u32 = 30;
+/// 最初のリクエストヘッダを読み切るまでの上限秒数（slowloris 対策）。
+/// NTRIP クライアントは接続直後にリクエスト行を送るので十分に余裕のある値。
+/// ストリーミング（source/client）へ移行する直前に 0=無制限へ戻す。
+const HEADER_READ_TIMEOUT_SECS: u32 = 15;
 
 fn handleConnection(args: ConnArgs) void {
     _ = args.state.active_handlers.fetchAdd(1, .seq_cst);
@@ -478,8 +482,12 @@ fn handleConnection(args: ConnArgs) void {
 
     var request_count: u32 = 0;
     while (request_count < MAX_REQUESTS_PER_CONN) : (request_count += 1) {
-        // 2 回目以降は idle 読み取りタイムアウトを設定（DOS 対策）。
-        if (request_count == 1) {
+        // 最初のヘッダ読みに上限を課す（slowloris 対策。1 バイトずつ送って
+        // ハンドラを握り続け max_clients を枯渇させる攻撃を防ぐ）。
+        // 2 回目以降は keep-alive idle 上限へ切り替える（DOS 対策）。
+        if (request_count == 0) {
+            setKeepAliveTimeout(args.stream, HEADER_READ_TIMEOUT_SECS) catch {};
+        } else if (request_count == 1) {
             setKeepAliveTimeout(args.stream, KEEP_ALIVE_IDLE_SECS) catch {};
         }
 
@@ -493,12 +501,16 @@ fn handleConnection(args: ConnArgs) void {
         const req = protocol.parseRequest(header);
         switch (req) {
             .source_login => |sl| {
-                // source は長時間ストリーミング — keep-alive 非対応、即終了
+                // source は長時間ストリーミング — keep-alive 非対応、即終了。
+                // ヘッダ用タイムアウトを解除（0=無制限）してから引き渡す。
+                setKeepAliveTimeout(args.stream, 0) catch {};
                 source_mod.handleSource(args.stream, args.state, sl, args.peer_addr);
                 return;
             },
             .client_get => |cg| {
-                // データストリームも長時間 — keep-alive 非対応、即終了
+                // データストリームも長時間 — keep-alive 非対応、即終了。
+                // ヘッダ用タイムアウトを解除（0=無制限）してから引き渡す。
+                setKeepAliveTimeout(args.stream, 0) catch {};
                 client_mod.handleClient(args.stream, args.state, cg, args.peer_addr);
                 return;
             },
