@@ -119,14 +119,16 @@ fn parseSourceLoginV1(header: []const u8) ?SourceLogin {
     const line_end = std.mem.indexOfScalar(u8, header, '\n') orelse return null;
     const first_line = std.mem.trimEnd(u8, header[0..line_end], " \r");
 
-    // "SOURCE " は 7 文字。以降が "<password> /<mount>"
+    // "SOURCE " は 7 文字。以降が "<password> [/]<mount>"
     if (first_line.len < 8) return null;
     const rest = first_line[7..];
 
     const space = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
     const password = rest[0..space];
     const mount = std.mem.trimLeft(u8, rest[space + 1 ..], " ");
-    if (mount.len == 0 or mount[0] != '/') return null;
+    // 先頭スラッシュは任意。stock RTKLIB / MRTKLIB は "SOURCE <pass> <mount>"
+    // (スラッシュ無し) を送る。"/<mount>" への正規化は handleSource が行う。
+    if (mount.len == 0) return null;
 
     return .{
         .mount = mount,

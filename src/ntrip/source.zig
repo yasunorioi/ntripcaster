@@ -172,8 +172,21 @@ pub fn handleSource(
         return;
     }
 
+    // 先頭スラッシュの正規化。NTRIP v1 の SOURCE はマウントにスラッシュが無い
+    // 実装が多い (stock RTKLIB / MRTKLIB は "SOURCE <pass> <mount>")。POST
+    // /<mount> や client GET /<mount> と同じ StringHashMap キーに揃えるため
+    // "/<mount>" に正規化する。V2 と既にスラッシュ付きの V1 はそのまま。
+    var mount_buf: [256]u8 = undefined;
+    const mount = if (login.mount.len > 0 and login.mount[0] == '/')
+        login.mount
+    else if (login.mount.len + 1 <= mount_buf.len) blk: {
+        mount_buf[0] = '/';
+        @memcpy(mount_buf[1..][0..login.mount.len], login.mount);
+        break :blk mount_buf[0 .. login.mount.len + 1];
+    } else login.mount;
+
     // 4. Source オブジェクト作成
-    const src = Source.create(state.alloc, login.mount, peer_addr) catch |err| {
+    const src = Source.create(state.alloc, mount, peer_addr) catch |err| {
         writeSourceError(stream, login.is_v2, "ERROR - Internal Error\r\n", "500 Internal Server Error");
         state.logger.err("Source.create failed: {}", .{err});
         return;
@@ -185,17 +198,17 @@ pub fn handleSource(
     //   旧接続 (idle > SOURCE_TAKEOVER_IDLE_MS) を即 evict して mount を取り返す。
     //   現役で streaming 中の source (idle 小) は evict されず、新参が弾かれる
     //   ＝別基準局の誤設定による無限フラップは起きない。
-    if (state.evictStaleSource(login.mount, SOURCE_TAKEOVER_IDLE_MS)) {
+    if (state.evictStaleSource(mount, SOURCE_TAKEOVER_IDLE_MS)) {
         state.logger.warn(
             "source {s}: authenticated reconnect — evicted previous connection " ++
                 "(idle > {d}ms), taking over mount",
-            .{ login.mount, SOURCE_TAKEOVER_IDLE_MS },
+            .{ mount, SOURCE_TAKEOVER_IDLE_MS },
         );
     }
     state.registerSource(src) catch {
         src.destroy();
         writeSourceError(stream, login.is_v2, "ERROR - Mount already in use\r\n", "409 Conflict");
-        state.logger.warn("source rejected: mount {s} already in use", .{login.mount});
+        state.logger.warn("source rejected: mount {s} already in use", .{mount});
         return;
     };
 
@@ -206,7 +219,7 @@ pub fn handleSource(
         // 新 SOURCE が evict 経由で同じ mount を既に握ってる場合、ここで
         // 新エントリを誤って消さないよう "自分が登録した src と一致するときだけ
         // 外す"。
-        state.unregisterSourceIfSame(login.mount, src);
+        state.unregisterSourceIfSame(src.mount, src);
         // 全クライアントが clientLoop を抜けるまで待機（最大 2 秒）
         var waited: u32 = 0;
         while (src.client_count.load(.seq_cst) > 0 and waited < 200) : (waited += 1) {
@@ -238,7 +251,7 @@ pub fn handleSource(
     } else {
         stream.writeAll("OK\r\n") catch return;
     }
-    state.logger.info("source connected: mount={s} v2={}", .{ login.mount, login.is_v2 });
+    state.logger.info("source connected: mount={s} v2={}", .{ src.mount, login.is_v2 });
 
     // 7. RTCMデータ受信ループ
     //
@@ -249,7 +262,7 @@ pub fn handleSource(
     // 実装も多い)。厳密 chunked 対応は将来 issue。
     sourceLoop(stream, src);
 
-    state.logger.info("source disconnected: mount={s}", .{login.mount});
+    state.logger.info("source disconnected: mount={s}", .{src.mount});
 }
 
 /// メッセージタイプを Source に記録する（スレッドセーフ）。
