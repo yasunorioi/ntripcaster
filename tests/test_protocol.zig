@@ -25,6 +25,22 @@ test "parseRequest: SOURCE login basic" {
     try std.testing.expect(req.source_login.auth_header == null);
 }
 
+test "parseRequest: SOURCE login without leading slash" {
+    // stock RTKLIB / MRTKLIB send "SOURCE <pass> <mount>" with no leading
+    // slash; the parser accepts it and handleSource normalizes to "/<mount>".
+    const header = "SOURCE test_pass BUCU0\r\n\r\n";
+    const req = protocol.parseRequest(header);
+    try std.testing.expect(req == .source_login);
+    try std.testing.expectEqualStrings("test_pass", req.source_login.password);
+    try std.testing.expectEqualStrings("BUCU0", req.source_login.mount);
+    try std.testing.expect(!req.source_login.is_v2);
+}
+
+test "parseRequest: SOURCE with empty mount is rejected" {
+    const req = protocol.parseRequest("SOURCE test_pass \r\n\r\n");
+    try std.testing.expect(req == .invalid);
+}
+
 test "parseRequest: SOURCE with Source-Agent header" {
     const header = "SOURCE mypass /MOUNT1\r\nSource-Agent: NTRIP BNC/2.12\r\n\r\n";
     const req = protocol.parseRequest(header);
