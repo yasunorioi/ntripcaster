@@ -29,7 +29,9 @@ pub const Client = client_mod.Client;
 // する。
 pub const VrsHandler = struct {
     ctx: *anyopaque,
-    handle_fn: *const fn (ctx: *anyopaque, stream: io.Stream, peer: io.Address) void,
+    /// 認証は呼び出し側 (client.zig) が済ませてから呼ぶ。
+    /// `initial`: リクエストヘッダと同じ read で届いた後続バイト (GGA など)。
+    handle_fn: *const fn (ctx: *anyopaque, stream: io.Stream, peer: io.Address, is_v2: bool, initial: []const u8) void,
     matches_fn: *const fn (ctx: *anyopaque, mount: []const u8) bool,
 };
 
@@ -348,16 +350,27 @@ const ConnArgs = struct {
     peer_addr: io.Address,
 };
 
-fn readHeader(stream: io.Stream, buf: []u8) !usize {
+const HeaderRead = struct {
+    /// 空行までのリクエストヘッダ（終端の空行を含む）
+    header: []const u8,
+    /// 同じ read で届いてしまった body の先頭部分。捨てると最初の RTCM フレーム /
+    /// GGA が欠けるので、ハンドラへ引き渡すこと。
+    rest: []const u8,
+};
+
+fn readHeader(stream: io.Stream, buf: []u8) !HeaderRead {
     var total: usize = 0;
     while (total < buf.len) {
         const n = try stream.read(buf[total..]);
         if (n == 0) return error.ConnectionClosed;
         total += n;
-        if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n") != null) break;
-        if (std.mem.indexOf(u8, buf[0..total], "\n\n") != null) break;
+        const crlf = if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |p| p + 4 else total + 1;
+        const lf = if (std.mem.indexOf(u8, buf[0..total], "\n\n")) |p| p + 2 else total + 1;
+        // body (バイナリ) 中の "\n\n" 等を拾わないよう、先に現れた方を終端とする
+        const end = @min(crlf, lf);
+        if (end <= total) return .{ .header = buf[0..end], .rest = buf[end..total] };
     }
-    return total;
+    return error.HeaderTooLarge;
 }
 
 fn sendBadRequest(stream: io.Stream) void {
@@ -430,10 +443,16 @@ fn sendSourcetableResponse(stream: io.Stream, state: *ServerState, is_v2: bool, 
                 }
             }
 
+            src.msg_lock.lock();
+            const station = src.station;
+            src.msg_lock.unlock();
+
             entries.append(alloc, .{
                 .mount = src.mount,
                 .format = fmt,
                 .format_details = details.items,
+                .position = if (station) |st| .{ .lat_deg = st.lat_deg, .lon_deg = st.lon_deg } else null,
+                .auth_required = auth.clientAuthRequired(cfg, src.mount),
             }) catch {};
         }
     }
@@ -461,6 +480,10 @@ fn setKeepAliveTimeout(stream: io.Stream, secs: u32) void {
 /// V2 client-side keep-alive の上限（1 コネクション内のリクエスト最大数とアイドル秒数）。
 const MAX_REQUESTS_PER_CONN: u32 = 20;
 const KEEP_ALIVE_IDLE_SECS: u32 = 30;
+/// 最初のリクエストヘッダを読み切るまでの上限秒数（slowloris 対策）。
+/// NTRIP クライアントは接続直後にリクエスト行を送るので十分に余裕のある値。
+/// ストリーミング（source/client）へ移行する直前に 0=無制限へ戻す。
+const HEADER_READ_TIMEOUT_SECS: u32 = 15;
 
 fn handleConnection(args: ConnArgs) void {
     _ = args.state.active_handlers.fetchAdd(1, .seq_cst);
@@ -476,28 +499,34 @@ fn handleConnection(args: ConnArgs) void {
 
     var request_count: u32 = 0;
     while (request_count < MAX_REQUESTS_PER_CONN) : (request_count += 1) {
-        // 2 回目以降は idle 読み取りタイムアウトを設定（DOS 対策）。
-        if (request_count == 1) {
+        // 最初のヘッダ読みに上限を課す（slowloris 対策。1 バイトずつ送って
+        // ハンドラを握り続け max_clients を枯渇させる攻撃を防ぐ）。
+        // 2 回目以降は keep-alive idle 上限へ切り替える（DOS 対策）。
+        if (request_count == 0) {
+            setKeepAliveTimeout(args.stream, HEADER_READ_TIMEOUT_SECS);
+        } else if (request_count == 1) {
             setKeepAliveTimeout(args.stream, KEEP_ALIVE_IDLE_SECS);
         }
 
         var header_buf: [4096]u8 = undefined;
-        const header_len = readHeader(args.stream, &header_buf) catch {
+        const head = readHeader(args.stream, &header_buf) catch {
             if (request_count == 0) sendBadRequest(args.stream);
             return;
         };
-        const header = header_buf[0..header_len];
-
-        const req = protocol.parseRequest(header);
+        const req = protocol.parseRequest(head.header);
         switch (req) {
             .source_login => |sl| {
-                // source は長時間ストリーミング — keep-alive 非対応、即終了
-                source_mod.handleSource(args.stream, args.state, sl, args.peer_addr);
+                // source は長時間ストリーミング — keep-alive 非対応、即終了。
+                // ヘッダ用タイムアウトを解除（0=無制限）してから引き渡す。
+                setKeepAliveTimeout(args.stream, 0);
+                source_mod.handleSource(args.stream, args.state, sl, args.peer_addr, head.rest);
                 return;
             },
             .client_get => |cg| {
-                // データストリームも長時間 — keep-alive 非対応、即終了
-                client_mod.handleClient(args.stream, args.state, cg, args.peer_addr);
+                // データストリームも長時間 — keep-alive 非対応、即終了。
+                // ヘッダ用タイムアウトを解除（0=無制限）してから引き渡す。
+                setKeepAliveTimeout(args.stream, 0);
+                client_mod.handleClient(args.stream, args.state, cg, args.peer_addr, head.rest);
                 return;
             },
             .sourcetable_get => |sg| {

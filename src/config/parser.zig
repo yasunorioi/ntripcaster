@@ -37,6 +37,15 @@ pub const MountAuth = struct {
 /// 該当行の設定に従う。
 pub const MountAccess = enum { deny, open };
 
+/// client (rover) の user/password の扱い
+/// - .basic:  `/MOUNT:user:pass` の mount では Basic 認証で照合する
+/// - .ignore: 送られてきた user/password を見ない（空欄でも何が入っていても通す）。
+///            空欄を入力できない受信機 UI 向け。`/MOUNT` 行のある mount は全て
+///            オープン扱いになり、行の無い mount は `default_mount_access` に従う。
+///
+/// source 側の encoder_password と admin UI の認証には影響しない。
+pub const ClientAuth = enum { basic, ignore };
+
 /// FKP ソース局設定
 pub const FkpSource = struct {
     host: []const u8,
@@ -103,6 +112,8 @@ pub const Config = struct {
     mounts: std.StringHashMap(MountAuth),
     /// `mounts` に登録のない mount への client GET 時の既定挙動
     default_mount_access: MountAccess = .deny,
+    /// client の user/password を照合するか無視するか
+    client_auth: ClientAuth = .basic,
 
     // ── 管理 (admin) HTTP ────────────────────────────────────────────────
     /// 観測 UI / JSON API を提供する HTTP リスナーを起動するか
@@ -335,6 +346,15 @@ pub fn parse(allocator: std.mem.Allocator, content: []const u8) ParseError!Confi
             } else {
                 std.log.warn(
                     "unknown default_mount_access value '{s}' (expected 'open' or 'deny'); keeping default",
+                    .{value},
+                );
+            }
+        } else if (std.mem.eql(u8, key, "client_auth")) {
+            if (std.meta.stringToEnum(ClientAuth, value)) |v| {
+                config.client_auth = v;
+            } else {
+                std.log.warn(
+                    "unknown client_auth value '{s}' (expected 'basic' or 'ignore'); keeping default",
                     .{value},
                 );
             }

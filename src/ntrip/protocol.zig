@@ -8,8 +8,9 @@
 //!   - NTRIP v2 (HTTP/1.1 + "Ntrip-Version: Ntrip/2.0"):
 //!       GET (client / sourcetable), POST (source push, 100-continue 対応)
 //!
-//! V2 検出ルール: "Ntrip-Version" ヘッダーに "Ntrip/2.0" が含まれていれば v2。
-//! 値が無くてもヘッダーがあるだけで v2 扱い（互換性のため）。
+//! V2 検出ルール: "Ntrip-Version" ヘッダーがあれば v2。ただし値が "Ntrip/1.x" の
+//! ときは v1（v1 クライアントが "Ntrip/1.0" を明示することがある）。
+//! 未知の値・空の値は互換性のため v2 扱い。
 //!
 //! BKG差異(§2f):
 //!   Source-Agent の先頭5文字が "ntrip" でない接続は拒否する（仕様は推奨、実装は強制）。
@@ -36,6 +37,8 @@ pub const SourceLogin = struct {
     is_v2: bool,
     /// V2 のみ: "Expect: 100-continue" ヘッダーあり
     expects_100: bool,
+    /// V2 のみ: "Transfer-Encoding: chunked"（body のデコードが必要）
+    chunked: bool,
 };
 
 /// GET /<mount> リクエストのパース結果。
@@ -46,7 +49,7 @@ pub const ClientGet = struct {
     auth_header: ?[]const u8,
     /// User-Agent ヘッダー値（省略時 null）
     user_agent: ?[]const u8,
-    /// true = Ntrip-Version ヘッダーあり（NTRIP v2 クライアント）
+    /// true = NTRIP v2 クライアント（detectV2 参照）
     is_v2: bool,
     /// true = "Connection: keep-alive"（V2 sourcetable 連続要求用、データストリームでは無視）
     keep_alive: bool,
@@ -54,7 +57,7 @@ pub const ClientGet = struct {
 
 /// GET / (sourcetable) リクエストのパース結果。
 pub const SourcetableGet = struct {
-    /// true = Ntrip-Version ヘッダーあり（NTRIP v2 クライアント）
+    /// true = NTRIP v2 クライアント（detectV2 参照）
     is_v2: bool,
     /// true = "Connection: keep-alive"
     keep_alive: bool,
@@ -102,9 +105,16 @@ fn isKeepAlive(header: []const u8) bool {
     return std.ascii.indexOfIgnoreCase(conn, "keep-alive") != null;
 }
 
-/// "Ntrip-Version" ヘッダーで v2 か判定。値の中身は問わずヘッダー存在のみで判定。
+/// "Ntrip-Version" ヘッダーで v2 か判定。"Ntrip/1.x" の明示だけを v1 とする。
 fn detectV2(header: []const u8) bool {
-    return getHeader(header, "Ntrip-Version") != null;
+    const v = getHeader(header, "Ntrip-Version") orelse return false;
+    return !std.ascii.startsWithIgnoreCase(v, "Ntrip/1");
+}
+
+/// "Transfer-Encoding: chunked" 判定。
+fn isChunked(header: []const u8) bool {
+    const te = getHeader(header, "Transfer-Encoding") orelse return false;
+    return std.ascii.indexOfIgnoreCase(te, "chunked") != null;
 }
 
 /// "Expect: 100-continue" ヘッダー存在判定。
@@ -119,14 +129,16 @@ fn parseSourceLoginV1(header: []const u8) ?SourceLogin {
     const line_end = std.mem.indexOfScalar(u8, header, '\n') orelse return null;
     const first_line = std.mem.trimEnd(u8, header[0..line_end], " \r");
 
-    // "SOURCE " は 7 文字。以降が "<password> /<mount>"
+    // "SOURCE " は 7 文字。以降が "<password> [/]<mount>"
     if (first_line.len < 8) return null;
     const rest = first_line[7..];
 
     const space = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
     const password = rest[0..space];
     const mount = std.mem.trimStart(u8, rest[space + 1 ..], " ");
-    if (mount.len == 0 or mount[0] != '/') return null;
+    // 先頭スラッシュは任意。stock RTKLIB / MRTKLIB は "SOURCE <pass> <mount>"
+    // (スラッシュ無し) を送る。"/<mount>" への正規化は handleSource が行う。
+    if (mount.len == 0) return null;
 
     return .{
         .mount = mount,
@@ -135,6 +147,7 @@ fn parseSourceLoginV1(header: []const u8) ?SourceLogin {
         .agent = getHeader(header, "Source-Agent"),
         .is_v2 = false,
         .expects_100 = false,
+        .chunked = false,
     };
 }
 
@@ -153,7 +166,7 @@ fn parseSourceLoginV2(header: []const u8) ?SourceLogin {
     if (path.len == 0 or path[0] != '/') return null;
 
     // V2 は Ntrip-Version 必須（無ければ生 HTTP POST として拒否）
-    if (!detectV2(header)) return null;
+    if (getHeader(header, "Ntrip-Version") == null) return null;
 
     // Source-Agent 優先、無ければ User-Agent
     const agent = getHeader(header, "Source-Agent") orelse getHeader(header, "User-Agent");
@@ -165,6 +178,7 @@ fn parseSourceLoginV2(header: []const u8) ?SourceLogin {
         .agent = agent,
         .is_v2 = true,
         .expects_100 = expectsContinue(header),
+        .chunked = isChunked(header),
     };
 }
 

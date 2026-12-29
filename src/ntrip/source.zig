@@ -10,6 +10,7 @@ const os = @import("../os.zig");
 const server = @import("../server.zig");
 const auth = @import("../auth/basic.zig");
 const protocol = @import("protocol.zig");
+const chunked = @import("chunked.zig");
 const relay = @import("../relay/engine.zig");
 const rtcm3 = @import("rtcm3.zig");
 const sockopt = @import("../net/sockopt.zig");
@@ -62,7 +63,7 @@ pub const Source = struct {
     /// （msg_lock で保護）
     station: ?rtcm3.StationCoord,
     /// このソース由来で client が BufferOverrun (= ring buffer 追従失敗)
-    /// で切断された累積回数。u32 (rv32 は 64-bit atomic RMW 非対応、桁数も十分)。
+    /// で切断された累積回数。u32 (rv32 / mipsel は 64-bit atomic RMW 非対応、桁数も十分)。
     overrun_disconnects: std.atomic.Value(u32),
     /// このソースの TCP ストリームの fd。新規 SOURCE がこの mount に
     /// 来たとき、既存接続を外から shutdown して reconnect を即時通すために
@@ -132,11 +133,14 @@ fn writeSourceError(stream: io.Stream, is_v2: bool, v1_msg: []const u8, v2_statu
 ///   5. 成功応答 (V1: "OK\r\n" / V2: "HTTP/1.1 200 OK" + headers)
 ///   6. RTCMデータ受信ループ → RingBuffer に writeChunk
 ///   7. 切断時にマウント解放、active=false でクライアントを通知
+///
+/// `initial`: リクエストヘッダと同じ read で届いた body の先頭部分。
 pub fn handleSource(
     stream: io.Stream,
     state: *server.ServerState,
     login: protocol.SourceLogin,
     peer_addr: io.Address,
+    initial: []const u8,
 ) void {
     // 1. パスワード検証
     var pw_ok = false;
@@ -174,8 +178,21 @@ pub fn handleSource(
         return;
     }
 
+    // 先頭スラッシュの正規化。NTRIP v1 の SOURCE はマウントにスラッシュが無い
+    // 実装が多い (stock RTKLIB / MRTKLIB は "SOURCE <pass> <mount>")。POST
+    // /<mount> や client GET /<mount> と同じ StringHashMap キーに揃えるため
+    // "/<mount>" に正規化する。V2 と既にスラッシュ付きの V1 はそのまま。
+    var mount_buf: [256]u8 = undefined;
+    const mount = if (login.mount.len > 0 and login.mount[0] == '/')
+        login.mount
+    else if (login.mount.len + 1 <= mount_buf.len) blk: {
+        mount_buf[0] = '/';
+        @memcpy(mount_buf[1..][0..login.mount.len], login.mount);
+        break :blk mount_buf[0 .. login.mount.len + 1];
+    } else login.mount;
+
     // 4. Source オブジェクト作成
-    const src = Source.create(state.alloc, login.mount, peer_addr) catch |err| {
+    const src = Source.create(state.alloc, mount, peer_addr) catch |err| {
         writeSourceError(stream, login.is_v2, "ERROR - Internal Error\r\n", "500 Internal Server Error");
         state.logger.err("Source.create failed: {}", .{err});
         return;
@@ -187,17 +204,17 @@ pub fn handleSource(
     //   旧接続 (idle > SOURCE_TAKEOVER_IDLE_MS) を即 evict して mount を取り返す。
     //   現役で streaming 中の source (idle 小) は evict されず、新参が弾かれる
     //   ＝別基準局の誤設定による無限フラップは起きない。
-    if (state.evictStaleSource(login.mount, SOURCE_TAKEOVER_IDLE_MS)) {
+    if (state.evictStaleSource(mount, SOURCE_TAKEOVER_IDLE_MS)) {
         state.logger.warn(
             "source {s}: authenticated reconnect — evicted previous connection " ++
                 "(idle > {d}ms), taking over mount",
-            .{ login.mount, SOURCE_TAKEOVER_IDLE_MS },
+            .{ mount, SOURCE_TAKEOVER_IDLE_MS },
         );
     }
     state.registerSource(src) catch {
         src.destroy();
         writeSourceError(stream, login.is_v2, "ERROR - Mount already in use\r\n", "409 Conflict");
-        state.logger.warn("source rejected: mount {s} already in use", .{login.mount});
+        state.logger.warn("source rejected: mount {s} already in use", .{mount});
         return;
     };
 
@@ -208,7 +225,7 @@ pub fn handleSource(
         // 新 SOURCE が evict 経由で同じ mount を既に握ってる場合、ここで
         // 新エントリを誤って消さないよう "自分が登録した src と一致するときだけ
         // 外す"。
-        state.unregisterSourceIfSame(login.mount, src);
+        state.unregisterSourceIfSame(src.mount, src);
         // 全クライアントが clientLoop を抜けるまで待機（最大 2 秒）
         var waited: u32 = 0;
         while (src.client_count.load(.seq_cst) > 0 and waited < 200) : (waited += 1) {
@@ -240,18 +257,17 @@ pub fn handleSource(
     } else {
         stream.writeAll("OK\r\n") catch return;
     }
-    state.logger.info("source connected: mount={s} v2={}", .{ login.mount, login.is_v2 });
+    state.logger.info("source connected: mount={s} v2={}", .{ src.mount, login.is_v2 });
 
     // 7. RTCMデータ受信ループ
     //
-    // 注意: V2 POST body は "Transfer-Encoding: chunked" のはずだが、本実装は
-    // chunked decode をしない。RTCM3 フレームスキャンが先頭から自前で同期する
-    // ため、chunk size 行を「未知バイト列」として読み飛ばしても 99% 正常動作する
-    // (str2str など主要 V2 pusher は chunked headers なしに raw stream を流す
-    // 実装も多い)。厳密 chunked 対応は将来 issue。
-    sourceLoop(stream, src);
+    // V2 POST が "Transfer-Encoding: chunked" を宣言していればデコードしてから
+    // 中継する（宣言なしの V2 pusher は生ストリームなのでそのまま）。
+    sourceLoop(stream, src, initial, login.chunked) catch |err| {
+        state.logger.warn("source {s}: malformed chunked body: {}", .{ src.mount, err });
+    };
 
-    state.logger.info("source disconnected: mount={s}", .{login.mount});
+    state.logger.info("source disconnected: mount={s}", .{src.mount});
 }
 
 /// メッセージタイプを Source に記録する（スレッドセーフ）。
@@ -337,18 +353,27 @@ pub const SourceFeeder = struct {
 
 /// RTCMデータを受信してリングバッファに書き込むループ。
 /// 並行して RTCM3 フレーム解析を行い、メッセージタイプ統計を蓄積する。
-fn sourceLoop(stream: io.Stream, src: *Source) void {
-    var buf: [relay.RingBuffer.CHUNK_SIZE]u8 = undefined;
-    var feeder = SourceFeeder{};
-
-    while (true) {
-        const n = stream.read(&buf) catch break;
-        if (n == 0) break; // 接続閉鎖
-        feeder.feed(src, buf[0..n]);
-    }
-
+fn sourceLoop(stream: io.Stream, src: *Source, initial: []const u8, is_chunked: bool) !void {
     // ソース切断をクライアントループに通知
-    src.active.store(false, .seq_cst);
+    defer src.active.store(false, .seq_cst);
+
+    var decoder = chunked.Decoder{};
+    var feeder = SourceFeeder{};
+    var buf: [relay.RingBuffer.CHUNK_SIZE]u8 = undefined;
+
+    // 1 周目はヘッダと一緒に届いた分を処理し、以降は socket から読む
+    var received: usize = @min(initial.len, buf.len);
+    @memcpy(buf[0..received], initial[0..received]);
+    var first = true;
+
+    while (true) : (first = false) {
+        if (decoder.finished()) break; // 終端 chunk 受信済み
+        if (!first) {
+            received = stream.read(&buf) catch break;
+            if (received == 0) break; // 接続閉鎖
+        }
+        feeder.feed(src, if (is_chunked) try decoder.decode(buf[0..received]) else buf[0..received]);
+    }
 }
 
 // ── ローカル配線 base (embedded: Mosaic USB CDC / UART) ──────────────────────

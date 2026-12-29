@@ -334,3 +334,28 @@ test "buildCasterHeader: integrates with buildResponse as body" {
     try std.testing.expect(std.mem.indexOf(u8, resp, "STR;LIVE0;") != null);
     try std.testing.expect(std.mem.endsWith(u8, resp, "ENDSOURCETABLE\r\n"));
 }
+
+// ── STR レコードのフィールド位置 ──────────────────────────────────────────────
+
+test "STR row has 19 fields with auth/fee/bitrate at the NTRIP positions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const sources = [_]sourcetable.SourceEntry{
+        .{ .mount = "/M1", .format = "RTCM 3.2", .format_details = "1005(1)", .auth_required = true, .position = .{ .lat_deg = 42.876, .lon_deg = 141.5 } },
+        .{ .mount = "/M2" },
+    };
+    const v1 = try sourcetable.buildResponse(arena.allocator(), "", "x", &sources);
+    const v2 = try sourcetable.buildResponseV2(arena.allocator(), "", "x", &sources, false);
+    for ([_][]const u8{ v1, v2 }) |resp| {
+        try expectStr(resp, "STR;M1;", &.{ "STR", "M1", "M1", "RTCM 3.2", "1005(1)", "", "", "", "", "42.88", "141.50", "0", "0", "", "none", "B", "N", "0", "" });
+        try expectStr(resp, "STR;M2;", &.{ "STR", "M2", "M2", "", "", "", "", "", "", "", "", "0", "0", "", "none", "N", "N", "0", "" });
+    }
+}
+
+fn expectStr(resp: []const u8, prefix: []const u8, expected: []const []const u8) !void {
+    const start = std.mem.indexOf(u8, resp, prefix) orelse return error.RowNotFound;
+    const len = std.mem.indexOf(u8, resp[start..], "\r\n").?;
+    var it = std.mem.splitScalar(u8, resp[start .. start + len], ';');
+    for (expected) |e| try std.testing.expectEqualStrings(e, it.next() orelse return error.TooFewFields);
+    try std.testing.expect(it.next() == null);
+}

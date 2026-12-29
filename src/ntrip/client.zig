@@ -81,7 +81,7 @@ fn writeErrorResponse(stream: io.Stream, is_v2: bool, status_line: []const u8, e
 }
 
 /// V2 クライアントへのストリーム開始ヘッダー（HTTP/1.1 200 OK + chunked）。
-fn writeV2StreamHeaders(stream: io.Stream) !void {
+pub fn writeV2StreamHeaders(stream: io.Stream) !void {
     var buf: [256]u8 = undefined;
     const headers = try std.fmt.bufPrint(&buf,
         "HTTP/1.1 200 OK\r\n" ++
@@ -100,7 +100,7 @@ fn writeV2StreamHeaders(stream: io.Stream) !void {
 
 /// HTTP/1.1 chunked encoding でデータを 1 チャンク送信する。
 /// 形式: "<hex-size>\r\n<data>\r\n"
-fn writeChunked(stream: io.Stream, data: []const u8) !void {
+pub fn writeChunked(stream: io.Stream, data: []const u8) !void {
     if (data.len == 0) return;
     var size_buf: [24]u8 = undefined;
     const size_line = try std.fmt.bufPrint(&size_buf, "{x}\r\n", .{data.len});
@@ -109,7 +109,28 @@ fn writeChunked(stream: io.Stream, data: []const u8) !void {
     try stream.writeAll("\r\n");
 }
 
+/// Basic 認証 / オープンマウントを判定する。拒否時は 401 を返して false。
+fn checkAuth(stream: io.Stream, state: *server.ServerState, get: protocol.ClientGet) bool {
+    // Authorization ヘッダーがある場合: Basic デコード → パスワード照合
+    if (get.auth_header) |ah| {
+        var cred_buf: [512]u8 = undefined;
+        if (auth.extractCredentials(ah, &cred_buf)) |cred| {
+            if (auth.authenticateClient(state.config, get.mount, cred.user, cred.pass)) return true;
+        } else |_| {}
+    }
+
+    // ヘッダーが無い / 壊れている場合もオープンマウントは許可
+    if (auth.authenticateClient(state.config, get.mount, "", "")) return true;
+
+    writeErrorResponse(stream, get.is_v2, "401 Unauthorized", "WWW-Authenticate: Basic realm=\"NtripCaster\"\r\n");
+    state.logger.warn("client rejected: unauthorized for mount {s}", .{get.mount});
+    return false;
+}
+
 /// クライアント接続のエントリポイント。
+///
+/// `initial`: リクエストヘッダと同じ read で届いた後続バイト（VRS の初回 GGA 等）。
+/// 通常マウントは rover からの上りデータを使わないので無視する。
 ///
 /// 処理フロー:
 ///   1. Basic認証 or オープンマウント判定
@@ -122,11 +143,14 @@ pub fn handleClient(
     state: *server.ServerState,
     get: protocol.ClientGet,
     peer_addr: io.Address,
+    initial: []const u8,
 ) void {
-    // 0. VRS mountpoint なら専用ハンドラに丸投げ (双方向 TCP + GGA 受信が必要)
+    // 0. VRS mountpoint なら専用ハンドラに渡す (双方向 TCP + GGA 受信が必要)。
+    //    専用ハンドラは認証を持たないので、必ずここで済ませる。
     if (state.vrs) |vh| {
         if (vh.matches_fn(vh.ctx, get.mount)) {
-            vh.handle_fn(vh.ctx, stream, peer_addr);
+            if (!checkAuth(stream, state, get)) return;
+            vh.handle_fn(vh.ctx, stream, peer_addr, get.is_v2, initial);
             return;
         }
     }
@@ -139,26 +163,7 @@ pub fn handleClient(
     };
 
     // 2. 認証判定
-    var auth_ok = false;
-
-    // Authorization ヘッダーがある場合: Basic デコード → パスワード照合
-    if (get.auth_header) |ah| {
-        var cred_buf: [512]u8 = undefined;
-        if (auth.extractCredentials(ah, &cred_buf)) |cred| {
-            auth_ok = auth.authenticateClient(state.config, get.mount, cred.user, cred.pass);
-        } else |_| {}
-    }
-
-    // Authorization がない場合もオープンマウントは許可
-    if (!auth_ok) {
-        auth_ok = auth.authenticateClient(state.config, get.mount, "", "");
-    }
-
-    if (!auth_ok) {
-        writeErrorResponse(stream, get.is_v2, "401 Unauthorized", "WWW-Authenticate: Basic realm=\"NtripCaster\"\r\n");
-        state.logger.warn("client rejected: unauthorized for mount {s}", .{get.mount});
-        return;
-    }
+    if (!checkAuth(stream, state, get)) return;
 
     // 3. ソースあたりクライアント数上限チェック
     if (src.client_count.load(.seq_cst) >= state.config.max_clients_per_source) {
@@ -166,6 +171,10 @@ pub fn handleClient(
         state.logger.warn("client rejected: max_clients_per_source ({d}) reached for mount {s}", .{ state.config.max_clients_per_source, get.mount });
         return;
     }
+
+    // 購読開始位置は応答より先に確定する。応答を受けた rover から見て「接続済み」
+    // 以降に届いたデータを、登録処理の隙間で取りこぼさないため。
+    const start_pos = src.ring.currentWritePos();
 
     // 4. 成功応答（V1 は ICY、V2 は HTTP/1.1 + chunked ヘッダー）
     if (get.is_v2) {
@@ -195,7 +204,7 @@ pub fn handleClient(
     // 6. データ配信ループ
     // LTE/Starlink rover 向けの socket 設定 (詰まり打ち切り + half-open 検出)
     sockopt.configureStreamingSocket(stream);
-    clientLoop(stream, src, client, get.is_v2, state);
+    clientLoop(stream, src, client, get.is_v2, state, start_pos);
 
     // V2 は終端 chunk "0\r\n\r\n" を送って streamed body を閉じる（best-effort）
     if (get.is_v2) {
@@ -207,11 +216,11 @@ pub fn handleClient(
 
 /// リングバッファからデータを読み取ってクライアントに送信するループ。
 /// ソース切断 / バッファオーバーラン / 送信エラーで終了する。
-fn clientLoop(stream: io.Stream, src: *server.Source, client: *Client, is_v2: bool, state: *server.ServerState) void {
+fn clientLoop(stream: io.Stream, src: *server.Source, client: *Client, is_v2: bool, state: *server.ServerState, start_pos: usize) void {
     _ = src.client_count.fetchAdd(1, .seq_cst);
     defer _ = src.client_count.fetchSub(1, .seq_cst);
 
-    var read_pos = src.ring.currentWritePos();
+    var read_pos = start_pos;
     var buf: [relay.RingBuffer.CHUNK_SIZE]u8 = undefined;
 
     // src.active が最初から false の場合の検出用 (clientLoop が一度も

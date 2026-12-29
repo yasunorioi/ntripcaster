@@ -230,3 +230,39 @@ test "authenticateSource: wrong encoder password" {
 
     try std.testing.expect(!auth.authenticateSource(&cfg, "wrong_pass"));
 }
+
+// ── client_auth ignore ───────────────────────────────────────────────────────
+
+test "client_auth ignore: any or empty credentials pass on listed mounts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var cfg = try parser.parse(arena.allocator(),
+        \\encoder_password enc
+        \\client_auth ignore
+        \\/LOCKED:user1:password1
+        \\/NULLAUTH::
+        \\/OPEN
+    );
+    defer cfg.deinit();
+
+    for ([_][]const u8{ "/LOCKED", "/NULLAUTH", "/OPEN" }) |m| {
+        try std.testing.expect(auth.authenticateClient(&cfg, m, "", ""));
+        try std.testing.expect(auth.authenticateClient(&cfg, m, "dummy", "dummy"));
+        try std.testing.expect(!auth.clientAuthRequired(&cfg, m));
+    }
+    // 未登録 mount は default_mount_access (既定 deny) のまま。source 認証も不変。
+    try std.testing.expect(!auth.authenticateClient(&cfg, "/UNLISTED", "dummy", "dummy"));
+    try std.testing.expect(!auth.authenticateSource(&cfg, "dummy"));
+}
+
+test "client_auth: default and unknown values keep checking credentials" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "/M:u:p\n", "client_auth bogus\n/M:u:p\n", "client_auth basic\n/M:u:p\n" }) |content| {
+        var cfg = try parser.parse(arena.allocator(), content);
+        defer cfg.deinit();
+        try std.testing.expect(auth.authenticateClient(&cfg, "/M", "u", "p"));
+        try std.testing.expect(!auth.authenticateClient(&cfg, "/M", "dummy", "dummy"));
+        try std.testing.expect(auth.clientAuthRequired(&cfg, "/M"));
+    }
+}

@@ -712,3 +712,169 @@ test "SOURCE takeover: a live source is NOT evicted (anti-flap)" {
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "ERROR") != null);
     try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "in use") != null);
 }
+
+// ── 仕様準拠の回帰テスト ──────────────────────────────────────────────────────
+
+const RTCM_FRAME: []const u8 = &.{ 0xD3, 0x00, 0x04, 0x43, 0x50, 0x0D, 0x0A, 0x11, 0x22, 0x33 };
+
+const TestServer = struct {
+    arena: std.heap.ArenaAllocator,
+    cfg: parser.Config,
+    state: server_mod.ServerState,
+    thread: std.Thread,
+
+    fn start(self: *TestServer, extra_conf: []const u8) !void {
+        self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        const alloc = self.arena.allocator();
+        const text = try std.mem.concat(alloc, u8, &.{ "encoder_password testpass\n/RELAY:user1:pass1\n/OPEN\n", extra_conf });
+        self.cfg = try parser.parse(alloc, text);
+        self.cfg.port = 0;
+        self.state = server_mod.ServerState.init(alloc, &self.cfg, "conf");
+        self.state.logger.stderr = false;
+        self.thread = try startServer(&self.state);
+    }
+
+    fn stop(self: *TestServer) void {
+        self.state.shutdown();
+        self.thread.join();
+        self.state.deinit();
+        self.cfg.deinit();
+        self.arena.deinit();
+    }
+
+    /// 接続して `request` を送る。read は 2 秒で打ち切る（失敗時に固まらないため）。
+    fn open(self: *TestServer, request: []const u8) !ntripcaster.io.Stream {
+        const conn = try ntripcaster.io.tcpConnectToAddress(try ntripcaster.io.Address.parseIp4("127.0.0.1", boundPort(&self.state)));
+        ntripcaster.io.setRecvTimeoutMs(conn.handle, 2000);
+        try conn.writeAll(request);
+        return conn;
+    }
+};
+
+/// `needle` が現れるまで読み、それまでに受信した全バイトを返す。
+fn readUntil(conn: ntripcaster.io.Stream, needle: []const u8, buf: []u8) ![]u8 {
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = try conn.read(buf[len..]);
+        if (n == 0) return error.EndOfStream;
+        len += n;
+        if (std.mem.indexOf(u8, buf[0..len], needle) != null) return buf[0..len];
+    }
+    return error.NotFound;
+}
+
+const POST_CHUNKED = "POST /OPEN HTTP/1.1\r\nNtrip-Version: Ntrip/2.0\r\nUser-Agent: NTRIP t\r\n" ++
+    "Authorization: Basic eDp0ZXN0cGFzcw==\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+test "v2: chunked POST body is de-chunked before relay" {
+    var ts: TestServer = undefined;
+    try ts.start("");
+    defer ts.stop();
+    var buf: [512]u8 = undefined;
+
+    const src = try ts.open(POST_CHUNKED);
+    defer src.close();
+    _ = try readUntil(src, "\r\n\r\n", &buf);
+
+    const cli = try ts.open("GET /OPEN HTTP/1.0\r\nUser-Agent: NTRIP t\r\n\r\n");
+    defer cli.close();
+    _ = try readUntil(cli, "\r\n\r\n", &buf);
+    ntripcaster.os.sleep(50 * std.time.ns_per_ms);
+
+    // フレームを chunk 境界で分断して送る
+    try src.writeAll("6\r\n" ++ RTCM_FRAME[0..6] ++ "\r\n4\r\n" ++ RTCM_FRAME[6..] ++ "\r\n");
+    const got = try readUntil(cli, RTCM_FRAME[6..], &buf);
+    try std.testing.expectEqualSlices(u8, RTCM_FRAME, got);
+}
+
+test "client declaring Ntrip/1.0 gets a raw ICY stream, not chunked" {
+    var ts: TestServer = undefined;
+    try ts.start("");
+    defer ts.stop();
+    var buf: [512]u8 = undefined;
+
+    const src = try ts.open("SOURCE testpass /OPEN\r\n\r\n");
+    defer src.close();
+    _ = try readUntil(src, "OK\r\n", &buf);
+    const cli = try ts.open("GET /OPEN HTTP/1.0\r\nNtrip-Version: Ntrip/1.0\r\nUser-Agent: NTRIP t\r\n\r\n");
+    defer cli.close();
+    try std.testing.expectEqualStrings("ICY 200 OK\r\n\r\n", try readUntil(cli, "\r\n\r\n", &buf));
+}
+
+test "source bytes arriving with the request header are kept" {
+    var ts: TestServer = undefined;
+    try ts.start("");
+    defer ts.stop();
+    var buf: [512]u8 = undefined;
+
+    const src = try ts.open("SOURCE testpass /OPEN\r\nSource-Agent: NTRIP t\r\n\r\n" ++ RTCM_FRAME);
+    defer src.close();
+    _ = try readUntil(src, "OK\r\n", &buf);
+
+    var waited: u32 = 0;
+    while (waited < 100) : (waited += 1) {
+        const snap = try ts.state.snapshotSources(ts.arena.allocator());
+        if (snap.len == 1 and snap[0].bytes_in == RTCM_FRAME.len) return;
+        ntripcaster.os.sleep(10 * std.time.ns_per_ms);
+    }
+    return error.InitialBytesLost;
+}
+
+const FakeVrs = struct {
+    calls: u32 = 0,
+    is_v2: bool = false,
+    initial: [64]u8 = undefined,
+    initial_len: usize = 0,
+
+    fn handle(ctx: *anyopaque, stream: ntripcaster.io.Stream, _: ntripcaster.io.Address, is_v2: bool, initial: []const u8) void {
+        const self: *FakeVrs = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        self.is_v2 = is_v2;
+        self.initial_len = initial.len;
+        @memcpy(self.initial[0..initial.len], initial);
+        stream.writeAll("VRS\r\n\r\n") catch {};
+    }
+    fn matches(_: *anyopaque, mount: []const u8) bool {
+        return std.mem.eql(u8, mount, "/VRS");
+    }
+};
+
+test "VRS mount requires credentials and receives the initial GGA bytes" {
+    var ts: TestServer = undefined;
+    try ts.start("/VRS:user1:pass1\n");
+    defer ts.stop();
+    var fake = FakeVrs{};
+    ts.state.vrs = .{ .ctx = &fake, .handle_fn = FakeVrs.handle, .matches_fn = FakeVrs.matches };
+    var buf: [512]u8 = undefined;
+
+    const bad = try ts.open("GET /VRS HTTP/1.0\r\nUser-Agent: NTRIP t\r\n\r\n");
+    defer bad.close();
+    try std.testing.expect(std.mem.startsWith(u8, try readUntil(bad, "\r\n\r\n", &buf), "HTTP/1.0 401"));
+    try std.testing.expectEqual(@as(u32, 0), fake.calls);
+
+    const good = try ts.open("GET /VRS HTTP/1.1\r\nNtrip-Version: Ntrip/2.0\r\n" ++
+        "Authorization: Basic dXNlcjE6cGFzczE=\r\n\r\n$GPGGA,1");
+    defer good.close();
+    _ = try readUntil(good, "VRS", &buf);
+    try std.testing.expectEqual(@as(u32, 1), fake.calls);
+    try std.testing.expect(fake.is_v2);
+    try std.testing.expectEqualStrings("$GPGGA,1", fake.initial[0..fake.initial_len]);
+}
+
+test "client_auth ignore: dummy credentials reach an auth-gated mount" {
+    var ts: TestServer = undefined;
+    try ts.start("client_auth ignore\n");
+    defer ts.stop();
+    var buf: [512]u8 = undefined;
+
+    const src = try ts.open("SOURCE testpass /RELAY\r\n\r\n");
+    defer src.close();
+    _ = try readUntil(src, "OK\r\n", &buf);
+    // ダミー "bad:wrong" / ヘッダーなし / 壊れた Authorization のどれでも通る
+    for ([_][]const u8{ "Authorization: Basic YmFkOndyb25n\r\n", "", "Authorization: Basic ???\r\n" }) |h| {
+        const req = try std.mem.concat(ts.arena.allocator(), u8, &.{ "GET /RELAY HTTP/1.0\r\n", h, "\r\n" });
+        const cli = try ts.open(req);
+        defer cli.close();
+        try std.testing.expect(std.mem.startsWith(u8, try readUntil(cli, "\r\n\r\n", &buf), "ICY 200 OK"));
+    }
+}
