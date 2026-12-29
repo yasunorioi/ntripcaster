@@ -53,8 +53,8 @@ have not been duplicated here.
 
 ## Build
 
-Requires **Zig 0.15.x** (tested with 0.15.2). `build.zig` `@compileError`s
-on 0.16+ — see "Zig 0.16+ note" below.
+Requires **Zig 0.16.x** (tested with 0.16.0). `build.zig` `@compileError`s
+on any other version — see "Zig 0.16 note" below.
 
 ```bash
 zig build                          # native debug build
@@ -71,23 +71,24 @@ zig build -Dtarget=x86_64-linux-musl      # x86_64 Alpine / OpenWrt
 
 Artifacts land in `zig-out/bin/ntripcaster`.
 
-### Zig 0.16+ note
+### Zig 0.16 note
 
-Zig 0.16 routed `std.Thread.Mutex` and `std.net` through the new
-`std.Io` interface (`std.Io.Mutex`, `std.Io.net`), so porting requires
-threading an `*std.Io` runtime through ServerState / Source / Relay /
-FKP. That work is not done yet, and 0.17 keeps the same design.
-Stay on 0.15.x for now (`build.zig` enforces this with a `@compileError`).
-If `snap` installed 0.16, replace it with the upstream tarball:
+Zig 0.16 moved the standard library's synchronisation and networking
+(`std.Thread.Mutex`, `std.net`, ...) behind the new `std.Io` interface, so
+this tree no longer builds with 0.15.x. The difference is contained in
+`src/io.zig` and `src/os.zig`; the Server / Source / Relay / FKP signatures
+are unchanged.
+
+`snap` cannot pin a Zig version, so install the upstream tarball:
 
 ```bash
-sudo snap remove zig
+sudo snap remove zig 2>/dev/null || true
 mkdir -p ~/.local/zig ~/.local/bin
 cd ~/.local/zig
-wget https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz
-tar xf zig-x86_64-linux-0.15.2.tar.xz
-ln -sf ~/.local/zig/zig-x86_64-linux-0.15.2/zig ~/.local/bin/zig
-zig version    # → 0.15.2
+wget https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+tar xf zig-x86_64-linux-0.16.0.tar.xz
+ln -sf ~/.local/zig/zig-x86_64-linux-0.16.0/zig ~/.local/bin/zig
+zig version    # → 0.16.0
 ```
 
 ## Install
