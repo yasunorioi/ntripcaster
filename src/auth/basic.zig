@@ -81,7 +81,7 @@ pub fn extractCredentials(header_value: []const u8, buf: []u8) AuthError!Credent
 /// `user`, `pass`: extractCredentials から得た認証情報
 ///
 /// 返り値:
-///   - true  … 認証成功（またはオープンマウント）
+///   - true  … 認証成功（またはオープンマウント / client_auth=ignore）
 ///   - false … マウント不明 / ユーザー不一致 / パスワード不一致
 pub fn authenticateClient(
     config: *const Config,
@@ -94,7 +94,7 @@ pub fn authenticateClient(
         return config.default_mount_access == .open;
     };
 
-    if (auth.open) return true;
+    if (auth.open or config.client_auth == .ignore) return true;
 
     for (auth.users) |u| {
         if (std.mem.eql(u8, u.name, user) and std.mem.eql(u8, u.password, pass)) {
@@ -102,6 +102,11 @@ pub fn authenticateClient(
         }
     }
     return false;
+}
+
+/// `mount` が client に user/password を要求するか（sourcetable の auth 欄用）。
+pub fn clientAuthRequired(config: *const Config, mount: []const u8) bool {
+    return !authenticateClient(config, mount, "", "");
 }
 
 /// NTRIP ソース（基準局）の認証を判定する。

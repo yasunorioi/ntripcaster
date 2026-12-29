@@ -6,6 +6,26 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### NTRIP 仕様準拠の修正
+
+- **⚠ 互換性: VRS mount にもアクセス制御を適用**: これまで `vrs_mountpoint` は
+  認証より先に処理され、誰でも接続できた。今後は他の mount と同じ規則に従うため、
+  `/MOUNT` 行も `default_mount_access open` も無い設定では 401 になる。
+- **`client_auth basic|ignore` を追加** (既定 `basic`): `ignore` は client の
+  user/password を見ない。空欄を許さない受信機 UI 向け。
+- **v2 POST source の chunked body をデコード**: 従来は chunk size 行ごと rover へ
+  中継し、chunk をまたぐ RTCM フレームが壊れていた。chunked 宣言つきで生 RTCM を
+  流す pusher は先頭バイトで判別して素通しする。
+- **`Ntrip-Version: Ntrip/1.x` を v1 として扱う**: 従来は v2 とみなし chunked で
+  応答していた (自身の FKP upstream も該当)。
+- **sourcetable の STR 行を 19 フィールドに修正**: auth 以降の位置ずれを直し、
+  マウント名の余分な `/` を除去。基準局座標と実際の認証要否 (B/N) を反映。
+- **ヘッダと同じパケットで届いたデータを保持**: source の先頭フレーム / VRS の
+  初回 GGA を捨てていた。4096 バイトを超えるヘッダは 400 で拒否する。
+- **接続直後の取りこぼしを解消**: client の購読開始位置を成功応答より先に確定する。
+  応答後の登録処理中に届いた RTCM が失われていた (relay テストが時々ハングした原因)。
+- **VRS が v2 rover に HTTP/1.1 + chunked で応答**: 従来は常に `ICY 200 OK`。
+
 ### Production hardening (100+ concurrent client 向け)
 
 - **slowloris 対策（最初のヘッダ読みにタイムアウト）**: `handleConnection`

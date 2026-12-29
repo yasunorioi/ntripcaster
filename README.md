@@ -326,6 +326,7 @@ sudo journalctl -u ntripcaster -f
 | `admin_user` | *(空)* | Basic 認証ユーザー（空なら認証無効） |
 | `admin_password` | *(空)* | Basic 認証パスワード |
 | `default_mount_access` | `deny` | `/MOUNT` 行が無い mount への client GET 既定挙動 (`deny` / `open`) |
+| `client_auth` | `basic` | client の user/password の扱い (`basic` = 照合する / `ignore` = 見ない) |
 
 ### マウントポイント
 
@@ -369,6 +370,26 @@ default_mount_access open
 
 `/MOUNT` や `/MOUNT:user:pass` で明示された mount はこの設定に関わらず
 個別行の設定が優先されます。
+
+##### user/password を無視する (`client_auth ignore`)
+
+受信機によっては UI が user/password の空欄を許さず、適当な値を入れないと
+接続できない。`ignore` にすると client が送ってきた user/password を一切
+見ず、空欄でもダミーでも通す:
+
+```ini
+client_auth ignore
+```
+
+- `/MOUNT:user:pass` と書いた mount も**オープン扱い**になる (誰でも GET 可)
+- `/MOUNT` 行の無い mount は従来どおり `default_mount_access` に従う
+- source 側の `encoder_password` と admin UI の認証には影響しない
+
+mount 単位でよければ、`/MOUNT` とだけ書いたオープンマウントも同じく
+user/password を無視する (`client_auth` の設定は不要)。
+
+VRS の mount (`vrs_mountpoint`) も同じアクセス制御に従うので、公開するには
+`/VRS_AUTO` のような行か `default_mount_access open` が必要。
 
 #### 命名規則
 

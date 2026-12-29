@@ -8,6 +8,7 @@ const std = @import("std");
 const server = @import("../server.zig");
 const auth = @import("../auth/basic.zig");
 const protocol = @import("protocol.zig");
+const chunked = @import("chunked.zig");
 const relay = @import("../relay/engine.zig");
 const rtcm3 = @import("rtcm3.zig");
 const sockopt = @import("../net/sockopt.zig");
@@ -130,11 +131,14 @@ fn writeSourceError(stream: std.net.Stream, is_v2: bool, v1_msg: []const u8, v2_
 ///   5. 成功応答 (V1: "OK\r\n" / V2: "HTTP/1.1 200 OK" + headers)
 ///   6. RTCMデータ受信ループ → RingBuffer に writeChunk
 ///   7. 切断時にマウント解放、active=false でクライアントを通知
+///
+/// `initial`: リクエストヘッダと同じ read で届いた body の先頭部分。
 pub fn handleSource(
     stream: std.net.Stream,
     state: *server.ServerState,
     login: protocol.SourceLogin,
     peer_addr: std.net.Address,
+    initial: []const u8,
 ) void {
     // 1. パスワード検証
     var pw_ok = false;
@@ -255,12 +259,11 @@ pub fn handleSource(
 
     // 7. RTCMデータ受信ループ
     //
-    // 注意: V2 POST body は "Transfer-Encoding: chunked" のはずだが、本実装は
-    // chunked decode をしない。RTCM3 フレームスキャンが先頭から自前で同期する
-    // ため、chunk size 行を「未知バイト列」として読み飛ばしても 99% 正常動作する
-    // (str2str など主要 V2 pusher は chunked headers なしに raw stream を流す
-    // 実装も多い)。厳密 chunked 対応は将来 issue。
-    sourceLoop(stream, src);
+    // V2 POST が "Transfer-Encoding: chunked" を宣言していればデコードしてから
+    // 中継する（宣言なしの V2 pusher は生ストリームなのでそのまま）。
+    sourceLoop(stream, src, initial, login.chunked) catch |err| {
+        state.logger.warn("source {s}: malformed chunked body: {}", .{ src.mount, err });
+    };
 
     state.logger.info("source disconnected: mount={s}", .{src.mount});
 }
@@ -279,28 +282,41 @@ fn recordMsgType(src: *Source, msg_type: u16) void {
 
 /// RTCMデータを受信してリングバッファに書き込むループ。
 /// 並行して RTCM3 フレーム解析を行い、メッセージタイプ統計を蓄積する。
-fn sourceLoop(stream: std.net.Stream, src: *Source) void {
+fn sourceLoop(stream: std.net.Stream, src: *Source, initial: []const u8, is_chunked: bool) !void {
+    // ソース切断をクライアントループに通知
+    defer src.active.store(false, .seq_cst);
+
+    var decoder = chunked.Decoder{};
     var buf: [relay.RingBuffer.CHUNK_SIZE]u8 = undefined;
     // RTCM3 フレーム解析用バッファ（チャンク跨ぎ対応：最大 2 チャンク分）
     var parse_buf: [relay.RingBuffer.CHUNK_SIZE * 2]u8 = undefined;
     var parse_len: usize = 0;
 
-    while (true) {
-        const n = stream.read(&buf) catch break;
-        if (n == 0) break; // 接続閉鎖
+    // 1 周目はヘッダと一緒に届いた分を処理し、以降は socket から読む
+    var received: usize = @min(initial.len, buf.len);
+    @memcpy(buf[0..received], initial[0..received]);
+    var first = true;
+
+    while (true) : (first = false) {
+        if (decoder.finished()) break; // 終端 chunk 受信済み
+        if (!first) {
+            received = stream.read(&buf) catch break;
+            if (received == 0) break; // 接続閉鎖
+        }
+        const chunk = if (is_chunked) try decoder.decode(buf[0..received]) else buf[0..received];
+        if (chunk.len == 0) continue;
 
         // Telemetry: 受信バイト数と最終受信時刻を更新（msg_lock 保護下で u64 を書き換え）
         const now_ms = std.time.milliTimestamp();
         src.msg_lock.lock();
-        src.bytes_in += n;
+        src.bytes_in += chunk.len;
         src.last_data_at_ms = now_ms;
         src.msg_lock.unlock();
 
         // リングバッファに透過転送（既存動作）
-        src.ring.writeChunk(buf[0..n]);
+        src.ring.writeChunk(chunk);
 
         // parse_buf に追記（溢れ防止）
-        const chunk = buf[0..n];
         if (parse_len + chunk.len <= parse_buf.len) {
             @memcpy(parse_buf[parse_len .. parse_len + chunk.len], chunk);
             parse_len += chunk.len;
@@ -336,7 +352,4 @@ fn sourceLoop(stream: std.net.Stream, src: *Source) void {
         }
         parse_len = remaining;
     }
-
-    // ソース切断をクライアントループに通知
-    src.active.store(false, .seq_cst);
 }

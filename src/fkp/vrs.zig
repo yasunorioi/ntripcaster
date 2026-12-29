@@ -22,6 +22,7 @@
 const std = @import("std");
 const parser = @import("../config/parser.zig");
 const server = @import("../server.zig");
+const client = @import("../ntrip/client.zig");
 const source_mod = @import("../ntrip/source.zig");
 const log_mod = @import("../log.zig");
 const relay = @import("../relay/engine.zig");
@@ -60,6 +61,8 @@ pub const VrsRover = struct {
     peer_addr: std.net.Address,
     started_at_ms: i64,
     alloc: std.mem.Allocator,
+    /// true = NTRIP v2 rover。送信データを HTTP chunked で包む。
+    chunked: bool = false,
 
     /// この rover に見せる仮想基準局 ID (12-bit, 0x800..0xFFF)。create() で
     /// 計算して固定。inject1005 / inject1008 / MSM7 ref_id 書き換えの全てで
@@ -120,6 +123,21 @@ pub const VrsRover = struct {
             .vrs_ref_id = @truncate(0x800 | (id & 0x7FF)),
         };
         return r;
+    }
+
+    /// rover への送信口。v1 は生バイト、v2 は chunked。
+    const Writer = struct {
+        stream: std.net.Stream,
+        chunked: bool,
+
+        pub fn writeAll(self: Writer, data: []const u8) !void {
+            if (self.chunked) return client.writeChunked(self.stream, data);
+            return self.stream.writeAll(data);
+        }
+    };
+
+    fn writer(self: *const VrsRover) Writer {
+        return .{ .stream = self.stream, .chunked = self.chunked };
     }
 
     pub fn destroy(self: *VrsRover) void {
@@ -242,18 +260,31 @@ pub const Runtime = struct {
         self: *Runtime,
         stream: std.net.Stream,
         peer_addr: std.net.Address,
+        is_v2: bool,
+        initial: []const u8,
     ) void {
         if (self.fkp_src == null) {
-            stream.writeAll("HTTP/1.0 503 Service Unavailable\r\n\r\n") catch {};
+            const resp = if (is_v2)
+                "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n"
+            else
+                "HTTP/1.0 503 Service Unavailable\r\n\r\n";
+            stream.writeAll(resp) catch {};
             return;
         }
 
-        // ICY 200 OK を送って rover を「接続成立」にする
-        stream.writeAll("ICY 200 OK\r\n\r\n") catch return;
+        // 成功応答を送って rover を「接続成立」にする (v1: ICY / v2: HTTP + chunked)
+        if (is_v2) {
+            client.writeV2StreamHeaders(stream) catch return;
+        } else {
+            stream.writeAll("ICY 200 OK\r\n\r\n") catch return;
+        }
+        // v2 は終端 chunk で body を閉じる (best-effort)
+        defer if (is_v2) stream.writeAll("0\r\n\r\n") catch {};
 
         const id = self.state.nextClientId();
         const rover = VrsRover.create(self.alloc, id, stream, peer_addr) catch return;
         defer rover.destroy();
+        rover.chunked = is_v2;
 
         self.rover_lock.lock();
         self.rovers.put(id, rover) catch {};
@@ -265,7 +296,7 @@ pub const Runtime = struct {
         }
 
         self.state.logger.info("[vrs] rover connected: id={d}", .{id});
-        runRoverLoop(self, rover);
+        runRoverLoop(self, rover, initial);
         self.state.logger.info(
             "[vrs] rover disconnected: id={d} vrs_ref_id=0x{X:0>3} in={d}B out={d}B uptime={d}s " ++
                 "frames_fwd={d} ref_id_rewritten={d} drop_total={d} (1005={d} 1006={d} 59={d}) " ++
@@ -294,9 +325,9 @@ pub const Runtime = struct {
 
 // ── dispatch (server.VrsHandler 用) ───────────────────────────────────────
 
-fn dispatchHandle(ctx: *anyopaque, stream: std.net.Stream, peer: std.net.Address) void {
+fn dispatchHandle(ctx: *anyopaque, stream: std.net.Stream, peer: std.net.Address, is_v2: bool, initial: []const u8) void {
     const rt: *Runtime = @ptrCast(@alignCast(ctx));
-    rt.handle(stream, peer);
+    rt.handle(stream, peer, is_v2, initial);
 }
 
 fn dispatchMatches(ctx: *anyopaque, mount: []const u8) bool {
@@ -306,7 +337,7 @@ fn dispatchMatches(ctx: *anyopaque, mount: []const u8) bool {
 
 // ── 内部: rover ハンドラ本体 ──────────────────────────────────────────────
 
-fn runRoverLoop(rt: *Runtime, rover: *VrsRover) void {
+fn runRoverLoop(rt: *Runtime, rover: *VrsRover, initial: []const u8) void {
     const fkp_src = rt.fkp_src.?;
 
     // 主上流の現在書き込み位置から購読開始
@@ -326,6 +357,7 @@ fn runRoverLoop(rt: *Runtime, rover: *VrsRover) void {
     // rover stream 読み取り用の小バッファ + 1 行 (GGA) 切り出し用
     var gga_acc: [256]u8 = undefined;
     var gga_len: usize = 0;
+    feedGga(rt, rover, gga_acc[0..], &gga_len, initial);
 
     // GGA を polling するため rover stream に短い read timeout を入れる。
     // upstream.zig と同じ手法 (SO_RCVTIMEO)。Linux では tv_usec = 100ms。
@@ -352,7 +384,7 @@ fn runRoverLoop(rt: *Runtime, rover: *VrsRover) void {
 
             // フレームスキャン → 1005/59 をスキップ、他はそのまま forward
             // rt 渡しで MSM7 に Phase 5b-3 補正を適用する
-            const advanced = forwardFiltered(rover.stream, parse_buf[0..parse_len], rover, rt) catch break;
+            const advanced = forwardFiltered(rover.writer(), parse_buf[0..parse_len], rover, rt) catch break;
             const remaining = parse_len - advanced;
             if (remaining > 0 and advanced > 0) {
                 std.mem.copyForwards(u8, parse_buf[0..remaining], parse_buf[advanced..parse_len]);
@@ -447,12 +479,15 @@ fn setRecvTimeoutMs(stream: std.net.Stream, ms: u32) !void {
 fn tryReadGga(rt: *Runtime, rover: *VrsRover, acc: []u8, acc_len: *usize) void {
     var buf: [256]u8 = undefined;
     const n = rover.stream.read(&buf) catch return;
-    if (n == 0) return;
+    feedGga(rt, rover, acc, acc_len, buf[0..n]);
+}
 
-    rover.bytes_in += n;
+/// 受信バイト列を行に組み立て、確定した行を GGA として処理する。
+fn feedGga(rt: ?*Runtime, rover: *VrsRover, acc: []u8, acc_len: *usize, data: []const u8) void {
+    rover.bytes_in += data.len;
 
     // acc に追記 (溢れたら捨てて先頭から)
-    for (buf[0..n]) |b| {
+    for (data) |b| {
         if (acc_len.* >= acc.len) {
             acc_len.* = 0; // 行が長すぎる: リセット
         }
@@ -725,7 +760,7 @@ fn inject1005(rt: *Runtime, rover: *VrsRover, lat_deg: f64, lon_deg: f64, alt_m:
     const frame = msm7.encodeMsg1005(rover.alloc, ref_id, ecef, true) catch return;
     defer rover.alloc.free(frame);
 
-    rover.stream.writeAll(frame) catch return error.WriteFailed;
+    rover.writer().writeAll(frame) catch return error.WriteFailed;
     rover.bytes_out += frame.len;
     rover.inject_1005_count += 1;
 
@@ -755,7 +790,7 @@ fn inject1005(rt: *Runtime, rover: *VrsRover, lat_deg: f64, lon_deg: f64, alt_m:
 fn injectAntenna(rt: *Runtime, rover: *VrsRover) !void {
     const frame = msm7.encodeMsg1008(rover.alloc, rover.vrs_ref_id, "ADVNULLANTENNA NONE", "") catch return;
     defer rover.alloc.free(frame);
-    rover.stream.writeAll(frame) catch return error.WriteFailed;
+    rover.writer().writeAll(frame) catch return error.WriteFailed;
     rover.bytes_out += frame.len;
     rover.inject_1008_count += 1;
     if (rover.inject_1008_count == 1) {
@@ -1053,4 +1088,16 @@ test "vrs: parseDdmm round trip with known values" {
     // 13745.6789 → 137 + 45.6789/60 = 137.7613
     const lon = parseDdmm("13745.6789", 3) orelse return error.ParseFailed;
     try testing.expectApproxEqAbs(@as(f64, 137.76132), lon, 0.00001);
+}
+
+test "vrs: GGA split between the request packet and later reads is parsed" {
+    var rover = makeTestRover(testing.allocator);
+    var acc: [256]u8 = undefined;
+    var len: usize = 0;
+    const line = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\r\n";
+    feedGga(null, &rover, &acc, &len, line[0..20]);
+    try std.testing.expect(!rover.has_position);
+    feedGga(null, &rover, &acc, &len, line[20..]);
+    try std.testing.expect(rover.has_position);
+    try std.testing.expectEqual(@as(u64, line.len), rover.bytes_in);
 }

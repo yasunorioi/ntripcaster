@@ -221,3 +221,23 @@ test "isNtripAgent: too short" {
     try std.testing.expect(!protocol.isNtripAgent("ntr"));
     try std.testing.expect(!protocol.isNtripAgent(""));
 }
+
+// ── Ntrip-Version の値 / Transfer-Encoding ───────────────────────────────────
+
+test "parseRequest: explicit Ntrip/1.0 is a v1 client" {
+    const req = protocol.parseRequest("GET /M HTTP/1.0\r\nNtrip-Version: Ntrip/1.0\r\n\r\n");
+    try std.testing.expect(!req.client_get.is_v2);
+    const st = protocol.parseRequest("GET / HTTP/1.0\r\nNtrip-Version: ntrip/1.0\r\n\r\n");
+    try std.testing.expect(!st.sourcetable_get.is_v2);
+}
+
+test "parseRequest: empty or unknown Ntrip-Version stays v2" {
+    try std.testing.expect(protocol.parseRequest("GET /M HTTP/1.1\r\nNtrip-Version:\r\n\r\n").client_get.is_v2);
+    try std.testing.expect(protocol.parseRequest("GET /M HTTP/1.1\r\nNtrip-Version: 2.0\r\n\r\n").client_get.is_v2);
+}
+
+test "parseRequest: POST reports chunked only when declared" {
+    const base = "POST /M HTTP/1.1\r\nNtrip-Version: Ntrip/2.0\r\n";
+    try std.testing.expect(!protocol.parseRequest(base ++ "\r\n").source_login.chunked);
+    try std.testing.expect(protocol.parseRequest(base ++ "Transfer-Encoding: Chunked\r\n\r\n").source_login.chunked);
+}

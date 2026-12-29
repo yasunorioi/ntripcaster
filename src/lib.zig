@@ -13,6 +13,7 @@ pub const net = struct {
 
 pub const ntrip = struct {
     pub const protocol = @import("ntrip/protocol.zig");
+    pub const chunked = @import("ntrip/chunked.zig");
     pub const sourcetable = @import("ntrip/sourcetable.zig");
     pub const rtcm3 = @import("ntrip/rtcm3.zig");
     pub const source = @import("ntrip/source.zig");
@@ -48,6 +49,7 @@ comptime {
     _ = server;
     _ = net.sockopt;
     _ = ntrip.protocol;
+    _ = ntrip.chunked;
     _ = ntrip.sourcetable;
     _ = ntrip.rtcm3;
     _ = ntrip.source;

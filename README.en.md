@@ -178,6 +178,7 @@ Most-touched keys:
 | `max_clients_per_source` | `100` | Concurrent clients per mount |
 | `max_sources` | `40` | Concurrent source cap |
 | `default_mount_access` | `deny` | `/MOUNT` line missing in config: `deny` returns 401, `open` lets anyone GET as long as a source is pushing |
+| `client_auth` | `basic` | `basic` checks rover user/password; `ignore` accepts anything (blank or dummy), making every listed `/MOUNT` open. For receivers whose UI refuses blank credentials. Source and admin auth are unaffected |
 | `admin_bind` | `127.0.0.1` | Admin HTTP listener address |
 | `admin_port` | `8080` | Admin HTTP listener port |
 | `admin_user` / `admin_password` | *(empty = no auth)* | Required if `admin_bind` is anything other than loopback |
@@ -194,6 +195,9 @@ however, is gated by `/MOUNT` lines in the config (unless
 /eniwa-hogehoge333                              # open mount (any rover)
 /eniwa-hogehoge333:rover1:pw1,rover2:pw2        # auth-gated mount
 ```
+
+The VRS mount (`vrs_mountpoint`) follows the same rules, so it needs a
+`/MOUNT` line or `default_mount_access open`.
 
 Config is read once at startup; restart the service after editing.
 

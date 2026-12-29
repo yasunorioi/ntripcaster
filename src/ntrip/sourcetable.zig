@@ -35,6 +35,10 @@ pub const SourceEntry = struct {
     format: []const u8 = "",
     /// フォーマット詳細（例: "1005(10),1077(1)"）。未検出の場合は空文字列。
     format_details: []const u8 = "",
+    /// 基準局座標 [deg]（RTCM 1005/1006 由来）。未受信なら null = 空欄。
+    position: ?struct { lat_deg: f64, lon_deg: f64 } = null,
+    /// true = Basic 認証が必要 ("B")、false = 不要 ("N")
+    auth_required: bool = false,
 };
 
 /// NTRIP v1 sourcetable CAS レコード
@@ -119,13 +123,39 @@ pub fn buildCasterHeader(
     return buf.toOwnedSlice(allocator);
 }
 
+/// 動的ソースの STR 行を追記する。NTRIP の STR レコードは全 19 フィールド:
+///   STR;mountpoint;identifier;format;format-details;carrier;nav-system;network;
+///   country;latitude;longitude;nmea;solution;generator;compr-encryp;
+///   authentication;fee;bitrate;misc
+///
+/// マウント名は先頭 "/" を含めない（クライアントは "GET /" + mountpoint を送る）。
+fn appendStrRows(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    sources: []const SourceEntry,
+) !void {
+    for (sources) |entry| {
+        const mount = if (std.mem.startsWith(u8, entry.mount, "/")) entry.mount[1..] else entry.mount;
+        try out.print(allocator, "STR;{s};{s};{s};{s};;;;;", .{
+            mount, mount, entry.format, entry.format_details,
+        });
+        if (entry.position) |p| {
+            try out.print(allocator, "{d:.2};{d:.2};", .{ p.lat_deg, p.lon_deg });
+        } else {
+            try out.appendSlice(allocator, ";;");
+        }
+        // nmea=0; solution=0 (単独局); generator; compr-encryp=none; auth; fee=N; bitrate; misc
+        try out.print(allocator, "0;0;;none;{s};N;0;\r\n", .{if (entry.auth_required) "B" else "N"});
+    }
+}
+
 /// "SOURCETABLE 200 OK" レスポンス全体を `allocator` 上に生成する。
 ///
 /// `body`: sourcetable.dat の内容（空文字列可）。
 /// `server_name`: Server ヘッダーに埋め込むサーバー名。
 /// `dynamic_sources`: 現在接続中のソース情報スライス。
 ///   各エントリを NTRIP STR 行として body 末尾に追記する。
-///   STR フォーマット: STR;mount;mount;format;format_details;;;;;;;;;N;N;0;;
+///   STR フォーマットは appendStrRows を参照。
 ///
 /// 返却値: 呼び出し元が `allocator.free()` で解放すること。
 pub fn buildResponse(
@@ -148,21 +178,7 @@ pub fn buildResponse(
         }
     }
 
-    // 動的ソースの STR 行を追記
-    // NTRIP STR フィールド順:
-    //   STR;mount;identifier;format;format-details;carrier;nav-sys;network;
-    //   country;lat;lon;NMEA;solution;generator;compr-encryp;auth;fee;bitrate;misc;
-    for (dynamic_sources) |entry| {
-        try full_body.appendSlice(allocator, "STR;");
-        try full_body.appendSlice(allocator, entry.mount);
-        try full_body.appendSlice(allocator, ";");
-        try full_body.appendSlice(allocator, entry.mount); // identifier = mount
-        try full_body.appendSlice(allocator, ";");
-        try full_body.appendSlice(allocator, entry.format);
-        try full_body.appendSlice(allocator, ";");
-        try full_body.appendSlice(allocator, entry.format_details);
-        try full_body.appendSlice(allocator, ";;;;;;;;;N;N;0;;\r\n");
-    }
+    try appendStrRows(allocator, &full_body, dynamic_sources);
 
     try full_body.appendSlice(allocator, "ENDSOURCETABLE\r\n");
 
@@ -203,17 +219,7 @@ pub fn buildResponseV2(
         }
     }
 
-    for (dynamic_sources) |entry| {
-        try full_body.appendSlice(allocator, "STR;");
-        try full_body.appendSlice(allocator, entry.mount);
-        try full_body.appendSlice(allocator, ";");
-        try full_body.appendSlice(allocator, entry.mount);
-        try full_body.appendSlice(allocator, ";");
-        try full_body.appendSlice(allocator, entry.format);
-        try full_body.appendSlice(allocator, ";");
-        try full_body.appendSlice(allocator, entry.format_details);
-        try full_body.appendSlice(allocator, ";;;;;;;;;N;N;0;;\r\n");
-    }
+    try appendStrRows(allocator, &full_body, dynamic_sources);
 
     try full_body.appendSlice(allocator, "ENDSOURCETABLE\r\n");
 
