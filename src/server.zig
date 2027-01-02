@@ -4,6 +4,8 @@
 //! 1接続1スレッドモデル（Phase 2）。Phase 3以降でio_uring非同期化予定。
 
 const std = @import("std");
+const io = @import("io.zig");
+const os = @import("os.zig");
 const parser = @import("config/parser.zig");
 const auth = @import("auth/basic.zig");
 const protocol = @import("ntrip/protocol.zig");
@@ -29,7 +31,7 @@ pub const VrsHandler = struct {
     ctx: *anyopaque,
     /// 認証は呼び出し側 (client.zig) が済ませてから呼ぶ。
     /// `initial`: リクエストヘッダと同じ read で届いた後続バイト (GGA など)。
-    handle_fn: *const fn (ctx: *anyopaque, stream: std.net.Stream, peer: std.net.Address, is_v2: bool, initial: []const u8) void,
+    handle_fn: *const fn (ctx: *anyopaque, stream: io.Stream, peer: io.Address, is_v2: bool, initial: []const u8) void,
     matches_fn: *const fn (ctx: *anyopaque, mount: []const u8) bool,
 };
 
@@ -38,7 +40,7 @@ pub const VrsHandler = struct {
 /// 観測専用の Source スナップショット。Mutex 越しに owned コピーを返すための型。
 pub const SourceSnapshot = struct {
     mount: []const u8,
-    peer_addr: std.net.Address,
+    peer_addr: io.Address,
     rtcm_detected: bool,
     client_count: u32,
     bytes_in: u64,
@@ -67,7 +69,7 @@ pub const SourceSnapshot = struct {
 pub const ClientSnapshot = struct {
     id: u64,
     mount: []const u8,
-    peer_addr: std.net.Address,
+    peer_addr: io.Address,
     bytes_out: u64,
     started_at_ms: i64,
 
@@ -80,22 +82,23 @@ pub const ClientSnapshot = struct {
 pub const ServerState = struct {
     config: *parser.Config,
     sources: std.StringHashMap(*Source),
-    source_lock: std.Thread.Mutex,
+    source_lock: os.Mutex,
     clients: std.AutoHashMap(u64, *Client),
     /// clients マップと next_client_id_value を保護する Mutex
-    client_lock: std.Thread.Mutex,
+    client_lock: os.Mutex,
     /// 採番済みクライアント ID（client_lock で保護）
     next_client_id_value: u64,
     alloc: std.mem.Allocator,
     logger: log_mod.Logger,
     /// sourcetable.dat を探すディレクトリ
     conf_dir: []const u8,
-    /// ヒープ上の TCP リスナー（shutdown() で deinit + free する）
-    listener: ?*std.net.Server,
+    /// ヒープ上の TCP リスナー（shutdown() で deinit + free する）。
+    /// backend 差は io.Listener が吸収 (posix: std.net.Server / lwip: lwip fd)。
+    listener: ?*io.Listener,
     /// サーバーが listen() に入ったことを通知するイベント
-    started_event: std.Thread.ResetEvent,
+    started_event: os.ResetEvent,
     /// 実際にバインドされたアドレス（started_event.wait() 後に読める）
-    listen_address: std.net.Address,
+    listen_address: io.Address,
     /// 接続中ハンドラースレッド数（deinit() 内でゼロを待機する）
     active_handlers: std.atomic.Value(u32),
     /// VRS dispatch (main.zig が VrsRuntime 作成後に差し込む)
@@ -129,7 +132,7 @@ pub const ServerState = struct {
         // ハンドラースレッドが全て終了するまで待機（最大2秒）
         var waited: u32 = 0;
         while (self.active_handlers.load(.seq_cst) > 0 and waited < 200) : (waited += 1) {
-            std.Thread.sleep(10 * std.time.ns_per_ms);
+            os.sleep(10 * std.time.ns_per_ms);
         }
         {
             self.source_lock.lock();
@@ -155,7 +158,7 @@ pub const ServerState = struct {
     pub fn shutdown(self: *ServerState) void {
         if (self.listener) |l| {
             // shutdown() でブロック中の accept() を起床させてから deinit()
-            std.posix.shutdown(l.stream.handle, .both) catch {};
+            l.shutdownAccept();
             l.deinit();
             self.alloc.destroy(l);
             self.listener = null;
@@ -204,14 +207,14 @@ pub const ServerState = struct {
         old.msg_lock.lock();
         const last_data = old.last_data_at_ms;
         old.msg_lock.unlock();
-        const now = std.time.milliTimestamp();
+        const now = os.milliTimestamp();
         if (now - last_data <= max_idle_ms) return false;
 
         // 旧 source を kill: 協調シャットダウン (active=false) +
         // socket 強制 shutdown (read() が即エラーで戻る)
         old.active.store(false, .seq_cst);
         const fd = old.stream_handle.load(.seq_cst);
-        if (fd >= 0) std.posix.shutdown(fd, .both) catch {};
+        if (fd >= 0) io.shutdownHandle(fd);
         _ = self.sources.remove(mount);
         // 旧 source struct は handleSource の defer が destroy する。
         // ここでは触らない。
@@ -342,9 +345,9 @@ pub const ServerState = struct {
 // ── 接続ディスパッチ ──────────────────────────────────────────────────────────
 
 const ConnArgs = struct {
-    stream: std.net.Stream,
+    stream: io.Stream,
     state: *ServerState,
-    peer_addr: std.net.Address,
+    peer_addr: io.Address,
 };
 
 const HeaderRead = struct {
@@ -355,7 +358,7 @@ const HeaderRead = struct {
     rest: []const u8,
 };
 
-fn readHeader(stream: std.net.Stream, buf: []u8) !HeaderRead {
+fn readHeader(stream: io.Stream, buf: []u8) !HeaderRead {
     var total: usize = 0;
     while (total < buf.len) {
         const n = try stream.read(buf[total..]);
@@ -370,11 +373,11 @@ fn readHeader(stream: std.net.Stream, buf: []u8) !HeaderRead {
     return error.HeaderTooLarge;
 }
 
-fn sendBadRequest(stream: std.net.Stream) void {
+fn sendBadRequest(stream: io.Stream) void {
     stream.writeAll("HTTP/1.0 400 Bad Request\r\n\r\n") catch {};
 }
 
-fn sendSourcetableResponse(stream: std.net.Stream, state: *ServerState, is_v2: bool, keep_alive: bool) void {
+fn sendSourcetableResponse(stream: io.Stream, state: *ServerState, is_v2: bool, keep_alive: bool) void {
     var arena = std.heap.ArenaAllocator.init(state.alloc);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -468,15 +471,10 @@ fn sendSourcetableResponse(stream: std.net.Stream, state: *ServerState, is_v2: b
     stream.writeAll(resp) catch {};
 }
 
-/// SO_RCVTIMEO を設定する（keep-alive アイドル時間の上限）。
-fn setKeepAliveTimeout(stream: std.net.Stream, secs: u32) !void {
-    const tv = std.posix.timeval{ .sec = @intCast(secs), .usec = 0 };
-    try std.posix.setsockopt(
-        stream.handle,
-        std.posix.SOL.SOCKET,
-        std.posix.SO.RCVTIMEO,
-        std.mem.asBytes(&tv),
-    );
+/// SO_RCVTIMEO を設定する（keep-alive アイドル時間の上限）。backend 差は
+/// io.setRecvTimeout が吸収する (posix: setsockopt / lwip: lwip_setsockopt)。
+fn setKeepAliveTimeout(stream: io.Stream, secs: u32) void {
+    io.setRecvTimeoutMs(stream.handle, secs * 1000);
 }
 
 /// V2 client-side keep-alive の上限（1 コネクション内のリクエスト最大数とアイドル秒数）。
@@ -505,9 +503,9 @@ fn handleConnection(args: ConnArgs) void {
         // ハンドラを握り続け max_clients を枯渇させる攻撃を防ぐ）。
         // 2 回目以降は keep-alive idle 上限へ切り替える（DOS 対策）。
         if (request_count == 0) {
-            setKeepAliveTimeout(args.stream, HEADER_READ_TIMEOUT_SECS) catch {};
+            setKeepAliveTimeout(args.stream, HEADER_READ_TIMEOUT_SECS);
         } else if (request_count == 1) {
-            setKeepAliveTimeout(args.stream, KEEP_ALIVE_IDLE_SECS) catch {};
+            setKeepAliveTimeout(args.stream, KEEP_ALIVE_IDLE_SECS);
         }
 
         var header_buf: [4096]u8 = undefined;
@@ -520,14 +518,14 @@ fn handleConnection(args: ConnArgs) void {
             .source_login => |sl| {
                 // source は長時間ストリーミング — keep-alive 非対応、即終了。
                 // ヘッダ用タイムアウトを解除（0=無制限）してから引き渡す。
-                setKeepAliveTimeout(args.stream, 0) catch {};
+                setKeepAliveTimeout(args.stream, 0);
                 source_mod.handleSource(args.stream, args.state, sl, args.peer_addr, head.rest);
                 return;
             },
             .client_get => |cg| {
                 // データストリームも長時間 — keep-alive 非対応、即終了。
                 // ヘッダ用タイムアウトを解除（0=無制限）してから引き渡す。
-                setKeepAliveTimeout(args.stream, 0) catch {};
+                setKeepAliveTimeout(args.stream, 0);
                 client_mod.handleClient(args.stream, args.state, cg, args.peer_addr, head.rest);
                 return;
             },
@@ -550,13 +548,12 @@ fn handleConnection(args: ConnArgs) void {
 /// TCP リスナーを起動して接続を受け付けるメインループ。
 /// state.shutdown() を呼ぶとループを抜ける。
 pub fn listen(state: *ServerState) !void {
-    const server_ptr = try state.alloc.create(std.net.Server);
-    errdefer state.alloc.destroy(server_ptr);
+    const listener_ptr = try state.alloc.create(io.Listener);
+    errdefer state.alloc.destroy(listener_ptr);
 
-    const addr = try std.net.Address.parseIp4("0.0.0.0", state.config.port);
-    server_ptr.* = try addr.listen(.{ .reuse_address = true });
-    state.listen_address = server_ptr.listen_address;
-    state.listener = server_ptr;
+    listener_ptr.* = try io.Listener.bind("0.0.0.0", state.config.port);
+    state.listen_address = listener_ptr.listenAddress();
+    state.listener = listener_ptr;
     state.started_event.set(); // listen 準備完了を通知
 
     state.logger.info(
@@ -565,7 +562,7 @@ pub fn listen(state: *ServerState) !void {
     );
 
     while (true) {
-        const conn = server_ptr.accept() catch |err| {
+        const conn = listener_ptr.accept() catch |err| {
             state.logger.info("accept() stopped: {}", .{err});
             break;
         };
@@ -576,7 +573,12 @@ pub fn listen(state: *ServerState) !void {
             .peer_addr = conn.address,
         };
 
-        const thread = std.Thread.spawn(.{}, handleConnection, .{args}) catch |err| {
+        // Backend-sized handler stack (os.conn_stack_size): 32 KiB on lwip, the
+        // large std.Thread default on posix. A handler holds header_buf[4096]
+        // and (while streaming) clientLoop's buf[CHUNK_SIZE=4096] simultaneously
+        // plus the std.fmt / lwip-send chain; 16 KiB overflowed on real inbound
+        // connections. The desktop default (MiB thread stacks) had hidden this.
+        const thread = os.Thread.spawn(.{ .stack_size = os.conn_stack_size }, handleConnection, .{args}) catch |err| {
             state.logger.warn("Thread.spawn failed: {}", .{err});
             conn.stream.close();
             continue;

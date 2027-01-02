@@ -1,9 +1,12 @@
 // build.zig — NtripCaster Zig rewrite
-// Zig 0.15.x ONLY  |  zero external dependencies
+// Zig 0.16.x ONLY  |  zero external dependencies
 //
-// 0.16+ requires migrating Mutex / net to the new std.Io interface
-// (entire codebase needs an *Io runtime threaded through Server / Source
-// / Relay / FKP). Not yet done. Pin to 0.15.x for now.
+// 0.16 で std.Thread.Mutex/RwLock/ResetEvent と std.net が撤去され、同期/
+// ネットワークは新 std.Io interface (io ハンドル必須) に統一された。本 caster
+// は io/os の 2 seam (src/os.zig / src/io.zig) にその差分を閉じ込めて対応する:
+//   - os.zig: グローバル std.Io.Threaded シングルトン経由で Mutex/RwLock/sleep
+//   - io.zig: posix backend を raw std.posix syscall で再実装 (std.net 非依存)
+// ハンドラ側 (Server / Source / Relay / FKP) の signature は不変。
 //
 // Build commands:
 //   zig build                                        # host target
@@ -15,15 +18,15 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-// Hard-fail on 0.16+ rather than producing 200 lines of API errors.
+// Hard-fail on non-0.16 rather than producing 200 lines of API errors.
 comptime {
     const v = builtin.zig_version;
-    if (v.major != 0 or v.minor != 15) {
+    if (v.major != 0 or v.minor != 16) {
         @compileError(std.fmt.comptimePrint(
-            "ntripcaster currently requires Zig 0.15.x (found {d}.{d}.{d}). " ++
-                "0.16+ port is blocked on the std.Io interface migration " ++
-                "(std.Thread.Mutex → std.Io.Mutex, std.net → std.Io.net). " ++
-                "Install Zig 0.15.2 from https://ziglang.org/download/0.15.2/",
+            "ntripcaster currently requires Zig 0.16.x (found {d}.{d}.{d}). " ++
+                "0.15 以前は std.Io interface 以前の API で本ツリーとは非互換 " ++
+                "(std.Io.Mutex / std.Io.net が無い)。" ++
+                "Install Zig 0.16.0 from https://ziglang.org/download/0.16.0/",
             .{ v.major, v.minor, v.patch },
         ));
     }
@@ -39,6 +42,15 @@ pub fn build(b: *std.Build) void {
         bool,
         "vrs_inject_antenna",
         b.option(bool, "vrs-inject-antenna", "Inject RTCM3 Type 1008 antenna descriptor for VRS rovers") orelse false,
+    );
+    // I/O backend 選択 (src/io.zig)。posix=host/Linux/クラウド、lwip=ESP-IDF(Tab5)。
+    // lwip backend は io_lwip.zig / os_lwip.zig が C シム (caster_net.c/caster_os.c)
+    // を extern fn 経由で叩く実装。host ビルドは posix のまま。
+    const IoBackend = enum { posix, lwip };
+    options_step.addOption(
+        IoBackend,
+        "io_backend",
+        b.option(IoBackend, "io-backend", "I/O backend: posix (host/cloud) or lwip (ESP-IDF/Tab5)") orelse .posix,
     );
     const options_mod = options_step.createModule();
 
@@ -138,5 +150,41 @@ pub fn build(b: *std.Build) void {
 
     b.step("test-integration", "Run integration tests (TCP)").dependOn(
         &b.addRunArtifact(int_tests).step,
+    );
+
+    // ── Embedded static library (M2: ESP-IDF/Tab5 link target) ─────────────
+    // ESP-IDF の CMake component がこの成果物 (libntripcaster.a) を firmware に
+    // リンクする。cross-compile の健全性検証用にも使う:
+    //   zig build caster-lib -Dio-backend=lwip \
+    //     -Dtarget=riscv32-freestanding -Dcpu=generic_rv32+m+a+f+c
+    const caster_mod = b.createModule(.{
+        .root_source_file = b.path("src/embedded.zig"),
+        .target = target,
+        .optimize = optimize,
+        // ESP-IDF provides newlib (malloc/free → PSRAM) and pthread. Zig
+        // needs libc "declared" to permit the extern "c" allocator decls;
+        // the actual symbols are resolved by the IDF final link. On the host
+        // this links the system libc for real (so the lib is host-buildable).
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = options_mod },
+        },
+    });
+    // lwip backend は FreeRTOS/lwip ヘッダを @cImport せず、C シム
+    // (components/ntripcaster/caster_os.c / caster_net.c) を extern fn で叩くので、
+    // この lib のクロスコンパイルに IDF の include dir 群は一切不要。シムの
+    // シンボルは firmware リンク段で解決される。
+
+    const caster_lib = b.addLibrary(.{
+        .name = "ntripcaster",
+        .linkage = .static,
+        .root_module = caster_mod,
+    });
+    // Bundle compiler-rt into the archive: std.fmt's float formatter pulls in
+    // 128-bit division (__udivti3) which the riscv32 libgcc esp-idf links does
+    // not provide. Zig's compiler-rt has it.
+    caster_lib.bundle_compiler_rt = true;
+    b.step("caster-lib", "Build embedded static library (ESP-IDF link target)").dependOn(
+        &b.addInstallArtifact(caster_lib, .{}).step,
     );
 }

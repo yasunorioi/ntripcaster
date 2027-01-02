@@ -35,16 +35,16 @@ fn startServer(state: *server_mod.ServerState) !std.Thread {
 
 /// バインドされた実際のポート番号を返す（started_event 後に呼ぶこと）。
 fn boundPort(state: *const server_mod.ServerState) u16 {
-    return state.listen_address.in.getPort();
+    return state.listen_address.getPort();
 }
 
 /// 接続して request を送り、レスポンスの先頭を resp_buf に読む。
 fn reqResp(port: u16, request: []const u8, resp_buf: []u8) !usize {
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
-    var conn = try std.net.tcpConnectToAddress(addr);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
+    var conn = try ntripcaster.io.tcpConnectToAddress(addr);
     defer conn.close();
     try conn.writeAll(request);
-    std.Thread.sleep(60 * std.time.ns_per_ms);
+    ntripcaster.os.sleep(60 * std.time.ns_per_ms);
     return conn.read(resp_buf);
 }
 
@@ -140,8 +140,8 @@ test "SOURCE correct password returns OK" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
-    var src = try std.net.tcpConnectToAddress(addr);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
+    var src = try ntripcaster.io.tcpConnectToAddress(addr);
     defer src.close();
 
     try src.writeAll("SOURCE testpass /RELAY\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
@@ -193,10 +193,10 @@ test "client wrong credentials returns 401" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // ソース接続
-    var src = try std.net.tcpConnectToAddress(addr);
+    var src = try ntripcaster.io.tcpConnectToAddress(addr);
     defer src.close();
     try src.writeAll("SOURCE testpass /RELAY\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok: [8]u8 = undefined;
@@ -229,10 +229,10 @@ test "source to client RTCM relay" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // ── ソース接続 ────────────────────────────────────────────────────────────
-    var src = try std.net.tcpConnectToAddress(addr);
+    var src = try ntripcaster.io.tcpConnectToAddress(addr);
     defer src.close();
     try src.writeAll("SOURCE testpass /RELAY\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok: [8]u8 = undefined;
@@ -240,7 +240,7 @@ test "source to client RTCM relay" {
     try std.testing.expectEqualStrings("OK\r\n", ok[0..ok_n]);
 
     // ── クライアント接続（user1:pass1 = dXNlcjE6cGFzczE=） ──────────────────
-    var cli = try std.net.tcpConnectToAddress(addr);
+    var cli = try ntripcaster.io.tcpConnectToAddress(addr);
     defer cli.close();
     try cli.writeAll(
         "GET /RELAY HTTP/1.0\r\n" ++
@@ -255,7 +255,7 @@ test "source to client RTCM relay" {
     // ── RTCMデータ送信 → 受信確認 ─────────────────────────────────────────────
     const rtcm: []const u8 = &.{ 0xD3, 0x00, 0x04, 0xAA, 0xBB, 0xCC, 0xDD };
     try src.writeAll(rtcm);
-    std.Thread.sleep(80 * std.time.ns_per_ms);
+    ntripcaster.os.sleep(80 * std.time.ns_per_ms);
 
     var data: [64]u8 = undefined;
     const data_n = try cli.read(&data);
@@ -279,20 +279,20 @@ test "open mount allows unauthenticated client" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // ソース接続
-    var src = try std.net.tcpConnectToAddress(addr);
+    var src = try ntripcaster.io.tcpConnectToAddress(addr);
     defer src.close();
     try src.writeAll("SOURCE testpass /OPEN\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok: [8]u8 = undefined;
     _ = try src.read(&ok);
 
     // 認証なしクライアント
-    var cli = try std.net.tcpConnectToAddress(addr);
+    var cli = try ntripcaster.io.tcpConnectToAddress(addr);
     defer cli.close();
     try cli.writeAll("GET /OPEN HTTP/1.0\r\nUser-Agent: NTRIP test/1.0\r\n\r\n");
-    std.Thread.sleep(60 * std.time.ns_per_ms);
+    ntripcaster.os.sleep(60 * std.time.ns_per_ms);
 
     var resp: [32]u8 = undefined;
     const n = try cli.read(&resp);
@@ -317,10 +317,10 @@ test "connection rejected when max_clients exceeded" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // 1つ目: SOURCE接続で active_handlers = 1
-    var src = try std.net.tcpConnectToAddress(addr);
+    var src = try ntripcaster.io.tcpConnectToAddress(addr);
     defer src.close();
     try src.writeAll("SOURCE testpass /RELAY\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok: [8]u8 = undefined;
@@ -352,17 +352,17 @@ test "client rejected when max_clients_per_source exceeded" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // ソース接続
-    var src = try std.net.tcpConnectToAddress(addr);
+    var src = try ntripcaster.io.tcpConnectToAddress(addr);
     defer src.close();
     try src.writeAll("SOURCE testpass /OPEN\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok: [8]u8 = undefined;
     _ = try src.read(&ok);
 
     // クライアント1: ICY 200 OK 受信 → client_count = 1 になる
-    var cli1 = try std.net.tcpConnectToAddress(addr);
+    var cli1 = try ntripcaster.io.tcpConnectToAddress(addr);
     defer cli1.close();
     try cli1.writeAll("GET /OPEN HTTP/1.0\r\nUser-Agent: NTRIP test/1.0\r\n\r\n");
     var icy: [32]u8 = undefined;
@@ -370,7 +370,7 @@ test "client rejected when max_clients_per_source exceeded" {
     try std.testing.expect(std.mem.startsWith(u8, icy[0..icy_n], "ICY 200 OK"));
 
     // client_count が 1 になるまで待つ
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    ntripcaster.os.sleep(50 * std.time.ns_per_ms);
 
     // クライアント2: max_clients_per_source(1)超過 → 503
     var buf: [64]u8 = undefined;
@@ -398,10 +398,10 @@ test "source rejected when max_sources exceeded" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // ソース1: OK
-    var src1 = try std.net.tcpConnectToAddress(addr);
+    var src1 = try ntripcaster.io.tcpConnectToAddress(addr);
     defer src1.close();
     try src1.writeAll("SOURCE testpass /RELAY\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok1: [8]u8 = undefined;
@@ -462,15 +462,15 @@ test "v2: GET stream returns HTTP/1.1 200 + chunked" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // 先にソースを接続
-    var src = try std.net.tcpConnectToAddress(addr);
+    var src = try ntripcaster.io.tcpConnectToAddress(addr);
     defer src.close();
     try src.writeAll("SOURCE testpass /OPEN\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok: [8]u8 = undefined;
     _ = try src.read(&ok);
-    std.Thread.sleep(30 * std.time.ns_per_ms);
+    ntripcaster.os.sleep(30 * std.time.ns_per_ms);
 
     // V2 クライアント接続
     var buf: [512]u8 = undefined;
@@ -649,10 +649,10 @@ test "SOURCE takeover: authenticated reconnect evicts an idle source, reclaims m
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // 旧接続: SOURCE で mount を握るが以後データを送らない（half-open 相当）。
-    var old = try std.net.tcpConnectToAddress(addr);
+    var old = try ntripcaster.io.tcpConnectToAddress(addr);
     defer old.close();
     try old.writeAll("SOURCE testpass /RELAY\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok1: [8]u8 = undefined;
@@ -661,10 +661,10 @@ test "SOURCE takeover: authenticated reconnect evicts an idle source, reclaims m
 
     // idle が takeover grace を超えるまで待つ（旧接続はデータを送らないので
     // last_data_at_ms は登録時刻のまま伸び続ける）。
-    std.Thread.sleep(@as(u64, @intCast(TAKEOVER_MS + 500)) * std.time.ns_per_ms);
+    ntripcaster.os.sleep(@as(u64, @intCast(TAKEOVER_MS + 500)) * std.time.ns_per_ms);
 
     // 新接続: 同 mount へ再接続 → takeover で即 OK が返るはず。
-    var new = try std.net.tcpConnectToAddress(addr);
+    var new = try ntripcaster.io.tcpConnectToAddress(addr);
     defer new.close();
     try new.writeAll("SOURCE testpass /RELAY\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok2: [16]u8 = undefined;
@@ -692,10 +692,10 @@ test "SOURCE takeover: a live source is NOT evicted (anti-flap)" {
     defer { state.shutdown(); t.join(); }
 
     const port = boundPort(&state);
-    const addr = try std.net.Address.parseIp4("127.0.0.1", port);
+    const addr = try ntripcaster.io.Address.parseIp4("127.0.0.1", port);
 
     // 現役接続: 直前に登録された（idle ≈ 0 << grace）。
-    var live = try std.net.tcpConnectToAddress(addr);
+    var live = try ntripcaster.io.tcpConnectToAddress(addr);
     defer live.close();
     try live.writeAll("SOURCE testpass /RELAY\r\nSource-Agent: NTRIP test/1.0\r\n\r\n");
     var ok1: [8]u8 = undefined;
@@ -743,17 +743,16 @@ const TestServer = struct {
     }
 
     /// 接続して `request` を送る。read は 2 秒で打ち切る（失敗時に固まらないため）。
-    fn open(self: *TestServer, request: []const u8) !std.net.Stream {
-        const conn = try std.net.tcpConnectToAddress(try std.net.Address.parseIp4("127.0.0.1", boundPort(&self.state)));
-        const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
-        try std.posix.setsockopt(conn.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
+    fn open(self: *TestServer, request: []const u8) !ntripcaster.io.Stream {
+        const conn = try ntripcaster.io.tcpConnectToAddress(try ntripcaster.io.Address.parseIp4("127.0.0.1", boundPort(&self.state)));
+        ntripcaster.io.setRecvTimeoutMs(conn.handle, 2000);
         try conn.writeAll(request);
         return conn;
     }
 };
 
 /// `needle` が現れるまで読み、それまでに受信した全バイトを返す。
-fn readUntil(conn: std.net.Stream, needle: []const u8, buf: []u8) ![]u8 {
+fn readUntil(conn: ntripcaster.io.Stream, needle: []const u8, buf: []u8) ![]u8 {
     var len: usize = 0;
     while (len < buf.len) {
         const n = try conn.read(buf[len..]);
@@ -780,7 +779,7 @@ test "v2: chunked POST body is de-chunked before relay" {
     const cli = try ts.open("GET /OPEN HTTP/1.0\r\nUser-Agent: NTRIP t\r\n\r\n");
     defer cli.close();
     _ = try readUntil(cli, "\r\n\r\n", &buf);
-    std.Thread.sleep(50 * std.time.ns_per_ms);
+    ntripcaster.os.sleep(50 * std.time.ns_per_ms);
 
     // フレームを chunk 境界で分断して送る
     try src.writeAll("6\r\n" ++ RTCM_FRAME[0..6] ++ "\r\n4\r\n" ++ RTCM_FRAME[6..] ++ "\r\n");
@@ -816,7 +815,7 @@ test "source bytes arriving with the request header are kept" {
     while (waited < 100) : (waited += 1) {
         const snap = try ts.state.snapshotSources(ts.arena.allocator());
         if (snap.len == 1 and snap[0].bytes_in == RTCM_FRAME.len) return;
-        std.Thread.sleep(10 * std.time.ns_per_ms);
+        ntripcaster.os.sleep(10 * std.time.ns_per_ms);
     }
     return error.InitialBytesLost;
 }
@@ -827,7 +826,7 @@ const FakeVrs = struct {
     initial: [64]u8 = undefined,
     initial_len: usize = 0,
 
-    fn handle(ctx: *anyopaque, stream: std.net.Stream, _: std.net.Address, is_v2: bool, initial: []const u8) void {
+    fn handle(ctx: *anyopaque, stream: ntripcaster.io.Stream, _: ntripcaster.io.Address, is_v2: bool, initial: []const u8) void {
         const self: *FakeVrs = @ptrCast(@alignCast(ctx));
         self.calls += 1;
         self.is_v2 = is_v2;
